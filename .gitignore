@@ -1,0 +1,4 @@
+.direnv
+.zig-cache
+lua-5.5.0
+zig-out/
