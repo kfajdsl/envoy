@@ -35,6 +35,7 @@ const release_targets = [_]ReleaseTarget{
 const EnvoyModuleOptions = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    root_source_file: std.Build.LazyPath,
 };
 
 pub fn build(b: *std.Build) void {
@@ -48,6 +49,7 @@ pub fn build(b: *std.Build) void {
     const envoy = addEnvoyModule(b, .{
         .target = target,
         .optimize = optimize,
+        .root_source_file = b.path("src/main.zig"),
     });
 
     const envoy_exe = b.addExecutable(.{
@@ -60,11 +62,25 @@ pub fn build(b: *std.Build) void {
         .name = "envoy",
         .root_module = envoy,
     });
+
+    const test_client = b.addExecutable(.{
+        .name = "envoy-test-client",
+        .root_module = addEnvoyModule(b, .{
+            .target = target,
+            .optimize = optimize,
+            .root_source_file = b.path("src/test_client.zig"),
+        }),
+    });
     const check_step = b.step("check", "Check if envoy compiles");
     check_step.dependOn(&envoy_exe_check.step);
+    check_step.dependOn(&test_client.step);
 
     const envoy_tests = b.addTest(.{
-        .root_module = envoy,
+        .root_module = addEnvoyModule(b, .{
+            .target = target,
+            .optimize = optimize,
+            .root_source_file = b.path("src/root.zig"),
+        }),
     });
     const run_envoy_tests = b.addRunArtifact(envoy_tests);
     const test_step = b.step("test", "Run tests");
@@ -78,6 +94,16 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the application");
     run_step.dependOn(&run_envoy_exe.step);
 
+    const install_test_client = b.addInstallArtifact(test_client, .{
+        .dest_dir = .{
+            .override = .{
+                .custom = "test-client/bin",
+            },
+        },
+    });
+    const test_client_step = b.step("test-client", "Build the Zig protocol test client");
+    test_client_step.dependOn(&install_test_client.step);
+
     addReleaseSteps(b, release_optimize);
 }
 
@@ -89,7 +115,7 @@ fn addEnvoyModule(b: *std.Build, options: EnvoyModuleOptions) *std.Build.Module 
     });
 
     const envoy = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
+        .root_source_file = options.root_source_file,
         .target = options.target,
         .optimize = options.optimize,
         .link_libc = true,
@@ -158,6 +184,7 @@ fn addReleaseSteps(b: *std.Build, release_optimize: std.builtin.OptimizeMode) vo
             .root_module = addEnvoyModule(b, .{
                 .target = target,
                 .optimize = release_optimize,
+                .root_source_file = b.path("src/main.zig"),
             }),
         });
         const install_release = b.addInstallArtifact(release_exe, .{
