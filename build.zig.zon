@@ -32,6 +32,7 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
+        .libxev = .{ .path = "libxev" },
         .lua = .{ .path = "lua-5.5.0" },
     },
     // Specifies the set of files and directories that are included in this package.
