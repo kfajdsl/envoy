@@ -1,6 +1,7 @@
 .direnv
 .zig-cache
 lua-5.5.0
+libxev
 zig-out/
 scratch/
 

@@ -4,7 +4,7 @@ overview: Define the Envoy core as a long-lived single-client Zig daemon with li
 todos:
   - id: package-libxev
     content: "Make `libxev` and build wiring the first milestone: mirror the existing Lua dependency flow for libxev in `flake.nix`, `build.zig.zon`, and `build.zig`, simplify `flake.nix` by removing unnecessary `nixpkgs` cross-compilation scaffolding, and rely on Zig's native cross-compilation for target-aware release outputs."
-    status: pending
+    status: completed
   - id: refactor-runtime-layout
     content: Split the current executable into a server entrypoint, transport, async host API, and PTY/session modules; keep `src/lua.zig` as thin Lua C API wrappers and add `src/lua_runtime.zig` for the higher-level embedded runtime; add a short core architecture doc; and add a separate Zig test-client build target for protocol and integration testing.
     status: pending
