@@ -3,6 +3,8 @@ const daemon = @import("daemon.zig");
 const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 
+const stdout = std.io.getStdOut().writer();
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -145,7 +147,7 @@ pub fn main() !void {
                 defer arena.deinit();
                 try printMessage(try protocol.decode(arena.allocator(), frame.payload));
             } else if (frame.stream_id == stream_id) {
-                try std.fs.File.stdout().writeAll(frame.payload);
+                try stdout.writeAll(frame.payload);
             }
         }
         return;
@@ -155,7 +157,7 @@ pub fn main() !void {
 }
 
 fn printUsage() !void {
-    try std.fs.File.stderr().writeAll(
+    try std.io.getStdErr().writer().writeAll(
         \\usage: envoy-test-client [--socket PATH] <command>
         \\  ping
         \\  list-sessions
@@ -235,15 +237,15 @@ fn readFrame(
 
 fn printMessage(message: protocol.ControlMessage) !void {
     switch (message) {
-        .hello_ok => |payload| try stdoutPrint("hello_ok server={s} protocol={d}\n", .{ payload.server_name, payload.protocol_version }),
-        .pong => |payload| try stdoutPrint("pong request_id={d}\n", .{payload.request_id}),
-        .ok => |payload| try stdoutPrint("ok request_id={d} message={s}\n", .{ payload.request_id, payload.message }),
-        .failure => |payload| try stdoutPrint("error request_id={any} message={s}\n", .{ payload.request_id, payload.message }),
-        .session_created => |payload| try stdoutPrint("session_created request_id={d} session_id={d}\n", .{ payload.request_id, payload.session_id }),
+        .hello_ok => |payload| try stdout.print("hello_ok server={s} protocol={d}\n", .{ payload.server_name, payload.protocol_version }),
+        .pong => |payload| try stdout.print("pong request_id={d}\n", .{payload.request_id}),
+        .ok => |payload| try stdout.print("ok request_id={d} message={s}\n", .{ payload.request_id, payload.message }),
+        .failure => |payload| try stdout.print("error request_id={any} message={s}\n", .{ payload.request_id, payload.message }),
+        .session_created => |payload| try stdout.print("session_created request_id={d} session_id={d}\n", .{ payload.request_id, payload.session_id }),
         .sessions => |payload| {
-            try stdoutPrint("sessions request_id={d} count={d}\n", .{ payload.request_id, payload.sessions.len });
+            try stdout.print("sessions request_id={d} count={d}\n", .{ payload.request_id, payload.sessions.len });
             for (payload.sessions) |summary| {
-                try stdoutPrint("  session {d} running={} attached={any} tty={s}\n", .{
+                try stdout.print("  session {d} running={} attached={any} tty={s}\n", .{
                     summary.id,
                     summary.running,
                     summary.attached_stream,
@@ -253,25 +255,19 @@ fn printMessage(message: protocol.ControlMessage) !void {
         },
         .lua_result => |payload| {
             switch (payload.value) {
-                .nil => try stdoutPrint("lua_result request_id={d} value=nil\n", .{payload.request_id}),
-                .boolean => |flag| try stdoutPrint("lua_result request_id={d} value={}\n", .{ payload.request_id, flag }),
-                .integer => |number| try stdoutPrint("lua_result request_id={d} value={d}\n", .{ payload.request_id, number }),
-                .string => |text| try stdoutPrint("lua_result request_id={d} value={s}\n", .{ payload.request_id, text }),
+                .nil => try stdout.print("lua_result request_id={d} value=nil\n", .{payload.request_id}),
+                .boolean => |flag| try stdout.print("lua_result request_id={d} value={}\n", .{ payload.request_id, flag }),
+                .integer => |number| try stdout.print("lua_result request_id={d} value={d}\n", .{ payload.request_id, number }),
+                .string => |text| try stdout.print("lua_result request_id={d} value={s}\n", .{ payload.request_id, text }),
             }
         },
-        .stream_opened => |payload| try stdoutPrint("stream_opened request_id={d} stream_id={d} session_id={d}\n", .{
+        .stream_opened => |payload| try stdout.print("stream_opened request_id={d} stream_id={d} session_id={d}\n", .{
             payload.request_id,
             payload.stream_id,
             payload.session_id,
         }),
-        .stream_closed => |payload| try stdoutPrint("stream_closed stream_id={d} reason={s}\n", .{ payload.stream_id, payload.reason }),
-        .session_exited => |payload| try stdoutPrint("session_exited session_id={d} exit_status={d}\n", .{ payload.session_id, payload.exit_status }),
-        else => try stdoutPrint("{s}\n", .{@tagName(message)}),
+        .stream_closed => |payload| try stdout.print("stream_closed stream_id={d} reason={s}\n", .{ payload.stream_id, payload.reason }),
+        .session_exited => |payload| try stdout.print("session_exited session_id={d} exit_status={d}\n", .{ payload.session_id, payload.exit_status }),
+        else => try stdout.print("{s}\n", .{@tagName(message)}),
     }
-}
-
-fn stdoutPrint(comptime fmt: []const u8, args: anytype) !void {
-    var buffer: [4096]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buffer, fmt, args);
-    try std.fs.File.stdout().writeAll(text);
 }
