@@ -2,9 +2,16 @@ const std = @import("std");
 const daemon = @import("daemon.zig");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
+    defer {
+        const status = debug_allocator.deinit();
+        if (status == .leak) {
+            std.log.debug("memory leak detected", .{});
+        } else {
+            std.log.debug("no memory leaks", .{});
+        }
+    }
+    const allocator = debug_allocator.allocator();
 
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
