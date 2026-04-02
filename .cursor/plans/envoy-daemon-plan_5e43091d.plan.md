@@ -4,10 +4,10 @@ overview: Define the Envoy core as a long-lived single-client Zig daemon with li
 todos:
   - id: package-libxev
     content: Make `libxev` and build wiring the first milestone: mirror the existing Lua dependency flow for libxev in `flake.nix`, `build.zig.zon`, and `build.zig`, simplify `flake.nix` by removing unnecessary `nixpkgs` cross-compilation scaffolding, and rely on Zig's native cross-compilation for target-aware release outputs.
-    status: completed
+    status: pending
   - id: refactor-runtime-layout
     content: Split the current executable into a server entrypoint, transport, async host API, and PTY/session modules; keep `src/lua.zig` as thin Lua C API wrappers and add `src/lua_runtime.zig` for the higher-level embedded runtime; add a short core architecture doc; and add a separate Zig test-client build target for protocol and integration testing.
-    status: in_progress
+    status: pending
   - id: implement-stream-protocol
     content: Build the single bidirectional multiplexed transport with a minimal outer frame of `stream_id + payload`, add a length prefix for byte-stream backends such as UDS or stdio, reserve stream `0` for MessagePack control messages, and keep nonzero streams as opaque payload channels without hard-coding an RPC model into Zig.
     status: pending
@@ -120,6 +120,8 @@ flowchart LR
 - Replace the current one-shot demo in [src/main.zig](src/main.zig) with a real embedded runtime that can load named chunks or modules supplied by the client.
 - Define a stable loader story so Emacs can push Lua code, update it, and replace it without restarting the daemon.
 - Keep daemon-owned state and Lua-owned state clearly separated so reloading scripts does not orphan PTYs or corrupt scheduler state.
+- Treat hot reload as in-place code replacement within the same Lua state: future event dispatch uses whatever Lua functions/tables are currently installed, while already-suspended coroutines continue with whatever code and captured state they already hold.
+- Do not attempt to migrate suspended coroutines to newly loaded code. In practice this is acceptable because handlers are expected to be fairly short-lived; new code applies to new events/work.
 - Treat loaded code as daemon-memory state in v1 rather than durable storage. On daemon restart, the client is responsible for reconnecting and reloading the Lua modules it depends on.
 
 ### 4. Coroutine-Aware Async Host API
@@ -140,6 +142,7 @@ flowchart LR
 - Persist per-session metadata: id, command, cwd, env, start time, tty name, resize history, attach state, exit state, and a bounded raw-byte log for replay on reattach.
 - Start with the hybrid model you selected: raw PTY output plus session metadata now, while keeping the protocol and storage open to future terminal-state checkpoints.
 - Expose PTY/session handles to Lua as opaque objects with minimal manipulation APIs where needed.
+- Lua-visible handle objects should be wrappers around Zig-owned resources. Garbage-collecting or losing references to a Lua wrapper must not implicitly destroy the underlying PTY/session; explicit close/kill semantics remain a host-side operation.
 - Bind PTY input/output to ordinary nonzero logical streams on demand rather than inventing a separate attach transport.
 - Keep raw PTY replay storage in memory in v1, with an explicit bounded ring-buffer policy and truncation semantics rather than implicit unbounded growth or disk persistence.
 
@@ -152,7 +155,9 @@ flowchart LR
 
 - Track long-lived resources by owner: connection-scoped coroutines, logical streams, and pending requests should be cleaned up when the single client transport connection disappears, while daemon-scoped state such as loaded modules and detached PTY sessions should remain alive.
 - Make PTY stream bindings explicitly attachable and detachable. Losing the client transport should not imply killing the PTY session unless the caller asked for that lifecycle.
-- Define cancellation semantics early for suspended Lua coroutines waiting on host operations so reloads, disconnects, and daemon shutdown do not leave orphaned resumptions behind.
+- Reload affects future dispatch only. Suspended coroutines and other long-lived Lua execution contexts keep running with the code/state they already captured.
+- Lua wrapper objects do not own PTY/session lifetime. Losing references to a wrapper only affects Lua reachability/GC, not the underlying Zig resource.
+- Define cleanup behavior for suspended Lua coroutines waiting on host operations when the client disconnects or the daemon shuts down, but do not introduce extra runtime introspection/cancellation machinery just for reload.
 
 ## Implementation Phases
 
@@ -213,7 +218,7 @@ flowchart LR
 ## Key Risks To Design Around
 
 - Because Lua should run within the daemon's evented runtime, blocking stdlib features and synchronous host APIs are architectural hazards and should be omitted rather than exposed.
-- Hot-reloading Lua itself should be straightforward if Zig only feeds events into the Lua runtime and Lua owns dispatch; the real care is in defining semantics for already-suspended coroutines and other long-lived Lua state while daemon-owned PTYs and sessions remain alive.
+- Hot-reloading Lua itself should be straightforward if Zig only feeds events into the Lua runtime and Lua owns dispatch; the real care is simply that already-suspended coroutines keep their captured code/state while new events use the new code.
 - PTY/session semantics differ subtly across Linux and Darwin, especially around child reaping and terminal lifecycle.
 - A long-lived daemon with PTY ownership needs a conservative local-only posture for the initial UDS backend and a clear single-client policy.
 - A very minimal outer framing format is desirable, but it requires discipline around control-stream conventions so later Lua-layer protocols do not accidentally depend on transport details.
