@@ -2,3 +2,8 @@
 .zig-cache
 lua-5.5.0
 zig-out/
+scratch/
+
+# i have no idea why vscode calva starts in this project but whatever
+.clj-kondo/
+.lsp/
