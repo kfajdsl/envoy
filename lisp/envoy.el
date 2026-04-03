@@ -70,6 +70,13 @@ by loading `envoy-transport'."
   :type '(choice (const :tag "Default (UDS)" nil)
                  (sexp :tag "Backend struct")))
 
+(defcustom envoy-binaries-directory nil
+  "Directory of Envoy executables, one per target, named `envoy-<target>'.
+Each <target> matches the Zig install triple (e.g. `aarch64-darwin',
+`x86_64-linux-musl').  Which file to use for a connection is decided by the
+transport."
+  :type '(choice (const :tag "Unset" nil) directory))
+
 ;;;; Connection struct
 
 (cl-defstruct (envoy-connection (:constructor envoy-connection--create))

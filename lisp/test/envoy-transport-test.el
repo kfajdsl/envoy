@@ -4,6 +4,7 @@
 
 (require 'ert)
 (require 'envoy-transport)
+(require 'envoy-test-fixtures)
 
 ;;; Byte helpers
 
@@ -119,18 +120,13 @@
     (should (= (caar dispatched) -1))
     (kill-buffer buf)))
 
-;;; UDS backend constructor
+;;; UDS live session
 
-(ert-deftest envoy-uds-backend-creates-valid-backend ()
-  "envoy-uds-backend returns an envoy-backend with all slots filled."
-  (let ((backend (envoy-uds-backend "/tmp/test.sock" "/usr/bin/envoy")))
-    (should (envoy-backend-p backend))
-    (should (equal (envoy-backend-name backend) "uds"))
-    (should (functionp (envoy-backend-start backend)))
-    (should (functionp (envoy-backend-connect backend)))
-    (should (functionp (envoy-backend-send backend)))
-    (should (functionp (envoy-backend-disconnect backend)))
-    (should (functionp (envoy-backend-live-p backend)))))
+(ert-deftest envoy-uds-live-handshake ()
+  "Real UDS backend starts the daemon and completes the client handshake."
+  (envoy-test--with-conn (conn)
+    (should (equal (envoy-backend-name (envoy-connection-backend conn)) "uds"))
+    (should (envoy-connection-live-p conn))))
 
 (provide 'envoy-transport-test)
 ;;; envoy-transport-test.el ends here

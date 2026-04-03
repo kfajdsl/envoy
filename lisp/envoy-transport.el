@@ -27,11 +27,6 @@
   :group 'envoy
   :prefix "envoy-uds-")
 
-(defcustom envoy-uds-binary-path "envoy"
-  "Path to the Envoy daemon binary.
-Can be an absolute path or a command name found on variable `exec-path'."
-  :type 'string)
-
 (defcustom envoy-uds-socket-directory nil
   "Directory for the daemon socket.
 When nil, defaults to /tmp/envoy-<uid>/."
@@ -119,19 +114,58 @@ are removed from RECV-BUFFER; partial trailing data is preserved."
    (or envoy-uds-socket-directory
        (format "/tmp/envoy-%d" (user-uid)))))
 
+;;;; Local UDS: binary target and path (daemon runs on this machine)
+
+(defun envoy-uds--system-arch-slug ()
+  "Return CPU arch token matching Zig's @tagName (e.g. aarch64, x86_64)."
+  (let ((cfg (downcase system-configuration)))
+    (cond
+     ((string-match-p "aarch64\\|arm64" cfg) "aarch64")
+     ((string-match-p "x86_64\\|amd64" cfg) "x86_64")
+     (t (error "Envoy UDS: unsupported host architecture in system-configuration %S"
+               system-configuration)))))
+
+(defun envoy-uds--local-daemon-target ()
+  "Return the <target> suffix for a daemon on this host (Zig-style names)."
+  (pcase system-type
+    ('darwin (concat (envoy-uds--system-arch-slug) "-darwin"))
+    ('gnu/linux
+     (concat (envoy-uds--system-arch-slug) "-linux-"
+             (if (string-match-p "musl" (downcase system-configuration))
+                 "musl"
+               "gnu")))
+    (_ (error "Envoy UDS: unsupported system-type %S for local daemon" system-type))))
+
+(defun envoy-uds--binary-path ()
+  "Absolute path to `envoy-<target>' under `envoy-binaries-directory'.
+For this transport the daemon is local, so <target> is `envoy-uds--local-daemon-target'.
+Signals `user-error' if the directory is unset or the file is missing."
+  (unless envoy-binaries-directory
+    (user-error
+     "Set `envoy-binaries-directory' to the directory containing envoy-<target>"))
+  (let* ((dir (file-name-as-directory (expand-file-name envoy-binaries-directory)))
+         (target (envoy-uds--local-daemon-target))
+         (path (expand-file-name (concat "envoy-" target) dir)))
+    (unless (file-executable-p path)
+      (user-error
+       "Envoy binary not found or not executable: %s (expected target %s)"
+       path target))
+    path))
+
 ;;;; UDS backend constructor
 
 ;;;###autoload
-(defun envoy-uds-backend (&optional socket-path binary-path)
+(defun envoy-uds-backend (&optional socket-path)
   "Create a UDS transport backend.
 SOCKET-PATH defaults to `envoy-uds-socket-path'.
-BINARY-PATH defaults to `envoy-uds-binary-path'."
-  (let ((sock (or socket-path (envoy-uds-socket-path)))
-        (bin (or binary-path envoy-uds-binary-path)))
+When starting the daemon, this transport picks the executable under
+`envoy-binaries-directory' for the machine where the socket lives (local UDS:
+this host's Zig-style target triple)."
+  (let ((sock (or socket-path (envoy-uds-socket-path))))
     (envoy-backend--create
      :name "uds"
      :start (lambda (on-frame on-disconnect on-ready)
-              (envoy-uds--start sock bin on-frame on-disconnect on-ready))
+              (envoy-uds--start sock on-frame on-disconnect on-ready))
      :connect (lambda (on-frame on-disconnect on-ready)
                 (envoy-uds--connect sock on-frame on-disconnect on-ready))
      :send #'envoy-uds--send
@@ -165,11 +199,12 @@ with the handle."
     (process-put proc 'envoy-uds-handle handle)
     (funcall on-ready handle)))
 
-(defun envoy-uds--start (socket-path binary-path
-                                     on-frame on-disconnect on-ready)
-  "Start the daemon at BINARY-PATH, then connect to SOCKET-PATH.
+(defun envoy-uds--start (socket-path on-frame on-disconnect on-ready)
+  "Start the daemon, then connect to SOCKET-PATH.
+The executable is `envoy-uds--binary-path' (local UDS → local target).
 ON-FRAME, ON-DISCONNECT, and ON-READY behave as in `envoy-uds--connect'."
-  (let ((dir (file-name-directory socket-path)))
+  (let ((dir (file-name-directory socket-path))
+        (binary-path (envoy-uds--binary-path)))
     (unless (file-directory-p dir)
       (make-directory dir t)
       (set-file-modes dir #o700))

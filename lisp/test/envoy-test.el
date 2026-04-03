@@ -2,34 +2,12 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'ert)
 (require 'envoy)
+(require 'envoy-transport)
 (require 'futur)
-
-;;;; Helpers
-
-(defun envoy-test--mock-backend (&optional send-fn)
-  "Create a mock backend.  Connect calls on-ready synchronously.
-SEND-FN, if provided, is called with (handle stream-id payload)."
-  (envoy-backend--create
-   :name "mock"
-   :start #'ignore
-   :connect (lambda (_on-frame _on-disconnect on-ready)
-              (funcall on-ready 'mock-handle))
-   :send (or send-fn (lambda (_h _s _p)))
-   :disconnect #'ignore
-   :live-p (lambda (_h) t)))
-
-(defun envoy-test--connected-conn (&optional send-fn on-event)
-  "Return a connection in `connected' state with a mock backend.
-SEND-FN captures outbound payloads.  ON-EVENT receives push events."
-  (let* ((backend (envoy-test--mock-backend send-fn))
-         (conn (envoy-connection--create
-                :backend backend
-                :handle 'mock-handle
-                :on-event on-event
-                :state 'connected)))
-    conn))
+(require 'envoy-test-fixtures)
 
 ;;;; Msgpack roundtrips (protocol sanity)
 
@@ -51,101 +29,104 @@ SEND-FN captures outbound payloads.  ON-EVENT receives push events."
     (should (= (envoy--next-id c) 2))
     (should (= (envoy--next-id c) 3))))
 
-;;;; envoy-request returns a futur
+;;;; envoy-request over live UDS
 
 (ert-deftest envoy-request-returns-futur ()
-  "envoy-request stores a futur in pending and sends the message."
-  (let* ((sent nil)
-         (conn (envoy-test--connected-conn
-                (lambda (_h _s p) (setq sent p)))))
+  "envoy-request stores a futur in pending before the response arrives."
+  (envoy-test--with-conn (conn)
     (let ((f (envoy-request conn "ping")))
       (should (futur-p f))
-      (should sent)
-      (should (= (hash-table-count (envoy-connection-pending conn)) 1)))))
+      (should (= (hash-table-count (envoy-connection-pending conn)) 1))
+      (should (equal (futur-blocking-wait-to-get-result f) t)))))
 
 (ert-deftest envoy-request-resolves-on-response ()
-  "Simulating a pong response delivers the futur."
-  (let* ((conn (envoy-test--connected-conn)))
+  "A ping receives a real pong from the daemon."
+  (envoy-test--with-conn (conn)
     (let ((f (envoy-request conn "ping")))
-      (envoy--handle-control conn '("pong" 1))
       (should (equal (futur-blocking-wait-to-get-result f) t))
       (should (= (hash-table-count (envoy-connection-pending conn)) 0)))))
 
 (ert-deftest envoy-request-error-fails-futur ()
-  "An error response fails the futur."
-  (let* ((conn (envoy-test--connected-conn))
-         (f (envoy-request conn "load_chunk" "x" "bad lua")))
-    (envoy--handle-control conn '("error" 1 "syntax error"))
-    (should-error (futur-blocking-wait-to-get-result f))))
+  "load_chunk with invalid Lua fails the futur."
+  (envoy-test--with-conn (conn)
+    (let ((f (envoy-request conn "load_chunk" "x" "bad lua")))
+      (should-error (futur-blocking-wait-to-get-result f)))))
 
 (ert-deftest envoy-request-multiple-independent ()
-  "Multiple requests resolve independently."
-  (let* ((conn (envoy-test--connected-conn))
-         (f1 (envoy-request conn "ping"))
-         (f2 (envoy-request conn "list_processes")))
-    (envoy--handle-control conn '("processes" 2 ((id . 1))))
-    (envoy--handle-control conn '("pong" 1))
-    (should (equal (futur-blocking-wait-to-get-result f1) t))
-    (should (equal (futur-blocking-wait-to-get-result f2) '((id . 1))))))
+  "Concurrent requests resolve with correct results."
+  (envoy-test--with-conn (conn)
+    (let ((f1 (envoy-request conn "ping"))
+          (f2 (envoy-request conn "list_processes")))
+      (should (equal (futur-blocking-wait-to-get-result f1) t))
+      (let ((procs (futur-blocking-wait-to-get-result f2)))
+        (should (sequencep procs))))))
 
-;;;; Control dispatch
+;;;; Handshake and control path
 
-(ert-deftest envoy-dispatch-hello-ok ()
-  "hello_ok sets state to ready and delivers the ready futur."
-  (let* ((backend (envoy-test--mock-backend))
-         (conn (envoy-connection--create :backend backend :handle 'h
-                                         :state 'connected))
-         (f (futur-new (lambda (fut)
-                         (setf (envoy-connection-ready-futur conn) fut)
-                         nil))))
-    (envoy--handle-control conn '("hello_ok" "envoy" 1))
+(ert-deftest envoy-handshake-and-server-info ()
+  "Transport comes up, hello completes, and hello_ok metadata is present."
+  (envoy-test--with-conn (conn)
     (should (eq (envoy-connection-state conn) 'ready))
-    (should (eq (futur-blocking-wait-to-get-result f) conn))
+    (should (envoy-connection-live-p conn))
     (should (equal (plist-get (envoy-connection-server-info conn) :name)
                    "envoy"))))
 
 (ert-deftest envoy-dispatch-process-created ()
-  (let* ((conn (envoy-test--connected-conn))
-         (f (envoy-request conn "create_process" "/tmp" '("sh") t)))
-    (envoy--handle-control conn '("process_created" 1 42))
-    (should (= (futur-blocking-wait-to-get-result f) 42))))
+  (envoy-test--with-conn (conn)
+    (let* ((f (envoy-request conn "create_process" "/tmp" '("sh" "-c" "true") nil))
+           (pid (futur-blocking-wait-to-get-result f)))
+      (should (integerp pid))
+      (should (> pid 0)))))
 
 (ert-deftest envoy-dispatch-stream-opened ()
-  (let* ((conn (envoy-test--connected-conn))
-         (f (envoy-request conn "open_stream" 5 "stdout" 42 0)))
-    (envoy--handle-control conn '("stream_opened" 1 5 "stdout" 42))
-    (should (equal (futur-blocking-wait-to-get-result f)
-                   '(5 "stdout" 42)))))
+  (envoy-test--with-conn (conn)
+    (let* (           (pid (futur-blocking-wait-to-get-result
+                 (envoy-request conn "create_process" "/tmp" '("sleep" "2") nil)))
+           (f (envoy-request conn "open_stream" 5 "stdout" pid 0)))
+      (should (equal (futur-blocking-wait-to-get-result f)
+                     `(5 "stdout" ,pid))))))
 
 (ert-deftest envoy-dispatch-process-exited ()
-  "process_exited emits through on-event."
-  (let* ((events nil)
-         (conn (envoy-test--connected-conn
-                nil (lambda (&rest args) (push args events)))))
-    (envoy--handle-control conn '("process_exited" 42 0))
-    (should (= (length events) 1))
-    (should (eq (caar events) 'process-exited))))
+  "Daemon pushes process-exited when the child exits."
+  (let (events)
+    (envoy-test--with-conn (conn :on-event (lambda (&rest args) (push args events)))
+      (let ((pid (futur-blocking-wait-to-get-result
+                  (envoy-request conn "create_process" "/tmp" '("sh" "-c" "exit 0") nil))))
+        (should (integerp pid))
+        (cl-loop repeat 200
+                 until (cl-find-if (lambda (e) (eq (car e) 'process-exited)) events)
+                 do (sleep-for 0 20))
+        (let ((ex (cl-find-if (lambda (e) (eq (car e) 'process-exited)) events)))
+          (should ex)
+          (should (equal (cadr ex) pid)))))))
 
 (ert-deftest envoy-dispatch-stream-closed ()
-  "stream_closed removes the handler and emits."
-  (let* ((events nil)
-         (conn (envoy-test--connected-conn
-                nil (lambda (&rest args) (push args events)))))
-    (puthash 5 #'ignore (envoy-connection-stream-handlers conn))
-    (envoy--handle-control conn '("stream_closed" 5 "detached"))
-    (should-not (gethash 5 (envoy-connection-stream-handlers conn)))
-    (should (eq (caar events) 'stream-closed))))
+  "When a bound stream's process exits, stream-closed is emitted."
+  (let (events)
+    (envoy-test--with-conn (conn :on-event (lambda (&rest args) (push args events)))
+      (let* ((pid (futur-blocking-wait-to-get-result
+                   (envoy-request conn "create_process" "/tmp" '("sleep" "3") nil)))
+             (_ (futur-blocking-wait-to-get-result
+                 (envoy-request conn "open_stream" 11 "stdout" pid 0))))
+        (puthash 11 #'ignore (envoy-connection-stream-handlers conn))
+        (cl-loop repeat 400
+                 until (cl-find-if (lambda (e) (eq (car e) 'stream-closed)) events)
+                 do (sleep-for 0 20))
+        (let ((sc (cl-find-if (lambda (e) (eq (car e) 'stream-closed)) events)))
+          (should sc)
+          (should (equal (cadr sc) 11)))
+        (should-not (gethash 11 (envoy-connection-stream-handlers conn)))))))
 
 ;;;; Cleanup
 
 (ert-deftest envoy-cleanup-fails-pending-futurs ()
   "Cleanup fails all pending request futurs."
-  (let* ((conn (envoy-test--connected-conn))
-         (f (envoy-request conn "ping")))
-    (envoy--cleanup conn)
-    (should-error (futur-blocking-wait-to-get-result f))
-    (should (eq (envoy-connection-state conn) 'disconnected))
-    (should-not (envoy-connection-handle conn))))
+  (envoy-test--with-conn (conn)
+    (let ((f (envoy-request conn "ping")))
+      (envoy--cleanup conn)
+      (should-error (futur-blocking-wait-to-get-result f))
+      (should (eq (envoy-connection-state conn) 'disconnected))
+      (should-not (envoy-connection-handle conn)))))
 
 ;;;; Stream id allocator
 
@@ -154,45 +135,33 @@ SEND-FN captures outbound payloads.  ON-EVENT receives push events."
     (should (= (envoy-alloc-stream-id c) 1))
     (should (= (envoy-alloc-stream-id c) 2))))
 
-;;;; begin-connection wiring
-
-(ert-deftest envoy-begin-connection-wires-transport ()
-  "begin-connection connects backend and starts handshake."
-  (let* ((sent nil)
-         (backend (envoy-backend--create
-                   :name "mock" :start #'ignore
-                   :connect (lambda (_of _od on-ready)
-                              (funcall on-ready 'h))
-                   :send (lambda (_h _s p) (setq sent p))
-                   :disconnect #'ignore
-                   :live-p (lambda (_) t)))
-         (f (futur-new (lambda (fut)
-                         (envoy--begin-connection
-                          backend (envoy-backend-connect backend) nil fut)
-                         nil))))
-    (should sent)
-    (should (not (null f)))))
-
 ;;;; Multiple connections
 
 (ert-deftest envoy-multiple-connections ()
-  "Two connections with different backends are independent."
-  (let* ((a-sent nil) (b-sent nil)
-         (mk (lambda (name sink)
-                (envoy-backend--create
-                 :name name :start #'ignore
-                 :connect (lambda (_of _od or) (funcall or 'h))
-                 :send (lambda (_h _s p) (funcall sink p))
-                 :disconnect #'ignore :live-p (lambda (_) t))))
-         (ba (funcall mk "a" (lambda (p) (setq a-sent p))))
-         (bb (funcall mk "b" (lambda (p) (setq b-sent p))))
-         (ca (envoy--begin-connection ba (envoy-backend-connect ba) nil nil))
-         (cb (envoy--begin-connection bb (envoy-backend-connect bb) nil nil)))
-    (should-not (eq ca cb))
-    (setq a-sent nil b-sent nil)
-    (envoy-request ca "ping")
-    (should a-sent)
-    (should-not b-sent)))
+  "Two UDS backends on different sockets are independent."
+  (envoy-test--maybe-skip-unless-binary)
+  (let* ((envoy-binaries-directory (envoy-test--zig-bin-dir))
+         (dir-a (make-temp-file "envoy-erta-" t))
+         (dir-b (make-temp-file "envoy-ertb-" t))
+         (sock-a (expand-file-name "daemon.sock" dir-a))
+         (sock-b (expand-file-name "daemon.sock" dir-b))
+         ca cb)
+    (unwind-protect
+        (progn
+          (setq ca (futur-blocking-wait-to-get-result
+                    (envoy-start :backend (envoy-uds-backend sock-a))))
+          (setq cb (futur-blocking-wait-to-get-result
+                    (envoy-start :backend (envoy-uds-backend sock-b))))
+          (should-not (eq ca cb))
+          (let ((f (envoy-request ca "ping")))
+            (should (= (hash-table-count (envoy-connection-pending ca)) 1))
+            (should (= (hash-table-count (envoy-connection-pending cb)) 0))
+            (should (equal (futur-blocking-wait-to-get-result f) t))))
+      (envoy-test--teardown-connection ca)
+      (envoy-test--teardown-connection cb)
+      (envoy-test--kill-stray-envoy-processes)
+      (ignore-errors (delete-directory dir-a t))
+      (ignore-errors (delete-directory dir-b t)))))
 
 (provide 'envoy-test)
 ;;; envoy-test.el ends here

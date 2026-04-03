@@ -38,6 +38,15 @@ const EnvoyModuleOptions = struct {
     root_source_file: std.Build.LazyPath,
 };
 
+fn envoyExecutableSlug(b: *std.Build, resolved: std.Build.ResolvedTarget) []const u8 {
+    const cpu = @tagName(resolved.result.cpu.arch);
+    return switch (resolved.result.os.tag) {
+        .macos => b.fmt("{s}-darwin", .{cpu}),
+        .linux => b.fmt("{s}-linux-{s}", .{ cpu, @tagName(resolved.result.abi) }),
+        else => b.fmt("{s}-{s}", .{ cpu, @tagName(resolved.result.os.tag) }),
+    };
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -52,14 +61,15 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
     });
 
+    const native_slug = envoyExecutableSlug(b, target);
     const envoy_exe = b.addExecutable(.{
-        .name = "envoy",
+        .name = b.fmt("envoy-{s}", .{native_slug}),
         .root_module = envoy,
     });
     b.installArtifact(envoy_exe);
 
     const envoy_exe_check = b.addExecutable(.{
-        .name = "envoy",
+        .name = b.fmt("envoy-{s}-check", .{native_slug}),
         .root_module = envoy,
     });
 
@@ -180,7 +190,7 @@ fn addReleaseSteps(b: *std.Build, release_optimize: std.builtin.OptimizeMode) vo
     inline for (release_targets) |release_target| {
         const target = b.resolveTargetQuery(release_target.query);
         const release_exe = b.addExecutable(.{
-            .name = "envoy",
+            .name = b.fmt("envoy-{s}", .{release_target.name}),
             .root_module = addEnvoyModule(b, .{
                 .target = target,
                 .optimize = release_optimize,
