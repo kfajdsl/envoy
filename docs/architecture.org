@@ -1,0 +1,203 @@
+* Envoy Core Architecture
+
+** Overview
+
+Envoy runs as a long-lived single-client daemon. The Zig layer acts as a minimal kernel providing transport, process management, and event loop integration. All control protocol dispatch and handler logic lives in Lua, loaded as an embedded bootstrap script at startup. The Emacs client (=lisp/=) provides the primary client implementation with a pluggable transport backend, async request/response via futurs, and logical stream multiplexing.
+
+The implementation is split into:
+
+- =src/daemon.zig=: UDS listener, single-client lifecycle, frame routing to Lua or process manager.
+- =src/transport.zig=: length-prefixed =stream_id + payload= framing for byte-stream transports.
+- =src/lua_runtime.zig=: embedded Lua VM, host function bindings, event dispatch to Lua, timer management.
+- =src/lua_msgpack.zig=: generic bidirectional Lua value / MessagePack conversion.
+- =src/bootstrap.lua=: control message handlers, handshake state machine, coroutine-based wait/wake, event callbacks.
+- =src/process.zig=: process creation (PTY or pipe mode), child reaping, replay buffering, and logical stream attachment.
+- =src/lua.zig=: thin Zig wrapper around the Lua C API.
+- =src/msgpack.zig=: MessagePack encoder/decoder.
+- =src/test_client.zig=: standalone protocol client for smoke tests and integration work.
+- =lisp/envoy.el=: Emacs client core -- connection lifecycle, request/response dispatch, stream handler registry.
+- =lisp/envoy-transport.el=: UDS transport backend and length-prefixed frame codec.
+
+** Architecture
+
+#+begin_example
+Client -> Transport (Zig) -> decode msgpack -> Lua _on_control(msg)
+                                                    |
+                                              Lua handlers
+                                                    |
+                                          envoy.send/spawn/bind/...
+                                                    |
+                                            Zig host functions
+                                                    |
+                                      Transport / Process Manager (Zig)
+#+end_example
+
+Zig calls Lua event handlers as plain synchronous =pcall= s within xev event loop callbacks. There is no separate Lua event loop. Lua manages its own coroutines via =coroutine.create/resume/yield= for async flows like stream ACK patterns.
+
+** Daemon Lifecycle
+
+- The transport backend is a local Unix domain socket at =/tmp/envoy-<uid>/daemon.sock=.
+- Envoy accepts at most one live client connection at a time.
+- When a client connects, Lua's =_on_connect= is called.
+- When a client disconnects, Lua's =_on_disconnect= is called, which unbinds all streams.
+- Process state survives client disconnections.
+
+** Wire Format
+
+All traffic shares one byte-stream transport connection.
+
+- Outer frame: =u32be frame_len= + =i32be stream_id= + opaque payload bytes.
+- =frame_len= includes the =stream_id= field plus payload bytes.
+- Logical stream =0= is reserved for control traffic (MessagePack-encoded arrays).
+- Nonzero logical streams carry opaque payload bytes for process I/O.
+
+** Control Protocol
+
+Control payloads on stream =0= are MessagePack arrays where the first element is a string message type tag. The protocol is defined entirely in =bootstrap.lua=. Current message types:
+
+*Client -> Server:*
+- =["hello", client_name]= -- initiate handshake
+- =["ping", request_id]= -- liveness check
+- =["shutdown", request_id]= -- stop daemon
+- =["load_chunk", request_id, name, source]= -- load Lua code
+- =["lua_call", request_id, function_name, [args]]= -- call a Lua function
+- =["list_processes", request_id]= -- list managed processes
+- =["create_process", request_id, cwd, [argv], pty]= -- spawn process
+- =["resize_process", request_id, process_id, rows, cols]= -- resize PTY
+- =["open_stream", request_id, stream_id, kind, process_id, replay_bytes]= -- bind stream
+- =["close_stream", request_id, stream_id]= -- unbind stream
+
+*Server -> Client:*
+- =["hello_ok", server_name, protocol_version]=
+- =["pong", request_id]=
+- =["ok", request_id, message]=
+- =["error", request_id_or_nil, message]=
+- =["lua_result", request_id, value]=
+- =["processes", request_id, [summaries]]=
+- =["process_created", request_id, process_id]=
+- =["stream_opened", request_id, stream_id, kind, process_id]=
+- =["stream_closed", stream_id, reason]=
+- =["process_exited", process_id, exit_status]=
+
+Adding new message types requires only editing =bootstrap.lua= -- no Zig recompilation needed.
+
+** Zig Host Functions
+
+The =envoy= global table exposes these primitives to Lua:
+
+| Function                         | Purpose                                    |
+|----------------------------------+--------------------------------------------|
+| =envoy.send(stream_id, value)=  | Encode Lua value as msgpack, send as frame |
+| =envoy.send_raw(stream_id, bytes)= | Send raw bytes as frame payload         |
+| =envoy.spawn({argv, cwd, pty})= | Fork/exec a process, return pid            |
+| =envoy.resize(pid, rows, cols)= | Resize a PTY                               |
+| =envoy.bind(pid, stream_id, replay?)= | Attach a stream to a process          |
+| =envoy.unbind(stream_id)=       | Detach a stream                            |
+| =envoy.unbind_all()=            | Detach all streams                         |
+| =envoy.processes()=             | List process summaries                     |
+| =envoy.shutdown()=              | Stop the daemon                            |
+| =envoy.timer(ms)=               | Schedule a timer, returns ID               |
+| =envoy.log(msg)=                | Write to daemon log                        |
+
+** Lua Callbacks (Zig -> Lua)
+
+| Callback                                    | When                                                                                                                               |
+|---------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------|
+| =envoy._on_control(msg)=                   | Control message received on stream 0                                                                                               |
+| =envoy._on_stream(stream_id, data)=        | Stub for future extensibility (not currently wired; inbound stream data is routed directly to the process manager by Zig)           |
+| =envoy._on_process_exit(pid, status)=      | Process exited                                                                                                                     |
+| =envoy._on_stream_close(stream_id, reason)= | Stream was detached                                                                                                               |
+| =envoy._on_connect()=                      | Client connected                                                                                                                   |
+| =envoy._on_disconnect()=                   | Client disconnected                                                                                                                |
+| =envoy._on_timer(id)=                      | Timer fired                                                                                                                        |
+
+** Lua Runtime
+
+- Selected standard libraries are opened: =base=, =coroutine=, =string=, =table=, =math=, =utf8=.
+- =load= is available for self-hosted code loading.
+- Unsafe globals (=loadfile=, =dofile=, =package=, =require=, =os=, =io=, =debug=) are removed.
+- The bootstrap script defines =envoy.wait(key)=, =envoy.wake(key)=, and =envoy.sleep(ms)= for coroutine-based async coordination.
+- User code can override or extend handlers at runtime via =load_chunk=.
+
+** Process Model
+
+Processes are created with either =openpty= (PTY mode) or pipes (pipe mode):
+
+- Stable numeric process IDs.
+- PTY master or pipe endpoints owned by the daemon.
+- Child process watched through xev process notifications.
+- Bounded raw output replay buffer per process.
+- Optional attachment of a nonzero logical stream for bidirectional process I/O.
+- Process exit produces a =process_exited= event routed through Lua.
+
+** Emacs Client
+
+The Emacs side is two files: =envoy.el= (protocol-agnostic core) and =envoy-transport.el= (UDS backend + frame codec). External dependencies are =msgpack= (MessagePack serialization) and =futur= (promise/future). Requires Emacs 29.1+.
+
+*** Backend Abstraction
+
+Transport is pluggable via the =envoy-backend= struct. Each backend provides five operations:
+
+| Slot         | Signature                                         | Purpose                                  |
+|--------------+---------------------------------------------------+------------------------------------------|
+| =start=      | =(lambda (on-frame on-disconnect on-ready))=      | Start the daemon and connect             |
+| =connect=    | =(lambda (on-frame on-disconnect on-ready))=      | Connect to an already-running daemon     |
+| =send=       | =(lambda (handle stream-id payload))=             | Send a frame                             |
+| =disconnect= | =(lambda (handle))=                               | Tear down the transport                  |
+| =live-p=     | =(lambda (handle))= -> bool                       | Check if transport is connected          |
+
+The =on-ready= callback receives an opaque handle once the transport is established. The default backend is a UDS backend created lazily by loading =envoy-transport=.
+
+*** Connection Lifecycle
+
+=envoy-connection= tracks per-connection state:
+
+- =state=: =disconnected= -> =connected= (transport up) -> =ready= (handshake done).
+- =pending=: hash table mapping =request-id= -> =futur=, for correlating responses.
+- =stream-handlers=: hash table mapping =stream-id= -> callback, for process I/O.
+- =next-stream-id=: monotonic allocator for client-side stream IDs.
+- =on-event=: optional callback for push notifications (=process-exited=, =stream-closed=).
+
+Connection flow: backend calls =on-ready= with handle -> client sends =["hello", "emacs-envoy"]= on stream 0 -> daemon replies =["hello_ok", ...]= -> =ready-futur= is delivered with the connection.
+
+On disconnect, all pending futurs are failed with =envoy-error= and all stream handlers are cleared.
+
+*** Public API
+
+| Function                                            | Purpose                                          |
+|-----------------------------------------------------+--------------------------------------------------|
+| =(envoy-start &key backend on-event)=               | Start daemon + connect, return =futur<conn>=     |
+| =(envoy-connect &key backend on-event)=             | Connect to running daemon, return =futur<conn>=  |
+| =(envoy-disconnect conn)=                           | Tear down connection                             |
+| =(envoy-request conn type &rest args)=              | Send control message, return =futur<response>=   |
+| =(envoy-send conn stream-id data)=                  | Send raw bytes on a logical stream               |
+| =(envoy-alloc-stream-id conn)=                      | Allocate a fresh nonzero stream ID               |
+| =(envoy-set-stream-handler conn stream-id handler)= | Register handler for incoming stream data        |
+| =(envoy-remove-stream-handler conn stream-id)=      | Remove stream handler                            |
+
+All functions take an explicit connection -- the library owns no global or buffer-local state.
+
+*** Frame Dispatch
+
+Incoming frames are routed by =envoy--handle-frame=:
+
+- Stream 0: payload is decoded from MessagePack, then dispatched by =envoy--handle-control= via =pcase= on the message type tag.
+- Nonzero streams: payload is passed to the registered stream handler (if any).
+
+=envoy-request= auto-generates a monotonic request ID and stashes a futur in =pending=. When a response arrives (=ok=, =error=, =pong=, =lua_result=, =processes=, =process_created=, =stream_opened=), the matching futur is resolved or failed. Unsolicited server events (=stream_closed=, =process_exited=) are forwarded to the connection's =on-event= callback.
+
+*** UDS Transport
+
+=envoy-transport.el= provides the default backend via =envoy-uds-backend=:
+
+- *Socket path*: =/tmp/envoy-<uid>/daemon.sock= (customizable via =envoy-uds-socket-directory=).
+- *Frame codec*: shared by any byte-stream transport. Encodes/decodes the same =u32be frame_len | i32be stream_id | payload= wire format as the Zig side. Max frame length is 1 MiB.
+- *Start*: resolves the daemon binary from =envoy-binaries-directory= as =envoy-<target>= where =<target>= is a Zig-style triple (e.g. =aarch64-darwin=, =x86_64-linux-musl=). Launches the daemon with =--socket <path>=, then retries connecting up to 30 times at 100ms intervals.
+- *Connect*: opens a =make-network-process= with =:family 'local=, installs a process filter that accumulates data in a unibyte receive buffer and drains complete frames.
+- *Disconnect*: kills the network process and the receive buffer.
+
+** Ownership Rules
+
+- Daemon-owned state: Lua VM, processes, replay buffers, process metadata.
+- Connection-scoped state: stream bindings (cleaned up on disconnect via Lua's =_on_disconnect=).
+- Process lifetime is independent of client connections.
