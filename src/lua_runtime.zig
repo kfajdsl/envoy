@@ -105,8 +105,8 @@ pub const Runtime = struct {
         lua.setField(state, -2, "log");
         pushHostFunction(state, self, luaSleep);
         lua.setField(state, -2, "sleep");
-        pushHostFunction(state, self, luaListSessions);
-        lua.setField(state, -2, "list_sessions");
+        pushHostFunction(state, self, luaListProcesses);
+        lua.setField(state, -2, "list_processes");
         lua.setGlobal(state, "envoy");
     }
 
@@ -289,7 +289,7 @@ fn luaSleep(state: ?*lua.State) callconv(.c) c_int {
     return lua.yieldK(actual_state, 0, 0, null);
 }
 
-fn luaListSessions(state: ?*lua.State) callconv(.c) c_int {
+fn luaListProcesses(state: ?*lua.State) callconv(.c) c_int {
     const actual_state = state.?;
     const runtime = runtimeFromUpvalue(actual_state);
 
@@ -298,7 +298,7 @@ fn luaListSessions(state: ?*lua.State) callconv(.c) c_int {
 
     const summaries = runtime.host.collectSummaries(arena.allocator()) catch |err| {
         var buf: [128]u8 = undefined;
-        const message = std.fmt.bufPrintZ(&buf, "envoy.list_sessions failed: {s}", .{@errorName(err)}) catch "envoy.list_sessions failed";
+        const message = std.fmt.bufPrintZ(&buf, "envoy.list_processes failed: {s}", .{@errorName(err)}) catch "envoy.list_processes failed";
         return lua.raiseError(actual_state, message);
     };
 
@@ -321,7 +321,11 @@ fn luaListSessions(state: ?*lua.State) callconv(.c) c_int {
             lua.pushNil(actual_state);
         }
         lua.setField(actual_state, -2, "exit_status");
-        lua.pushString(actual_state, summary.tty_name);
+        if (summary.tty_name) |name| {
+            lua.pushString(actual_state, name);
+        } else {
+            lua.pushNil(actual_state);
+        }
         lua.setField(actual_state, -2, "tty_name");
         if (summary.cwd) |cwd| {
             lua.pushString(actual_state, cwd);
@@ -346,7 +350,7 @@ test "runtime keeps restricted globals unavailable" {
     var loop = try xev.Loop.init(.{});
     defer loop.deinit();
 
-    var manager = @import("session.zig").Manager.init(
+    var manager = @import("process.zig").Manager.init(
         std.testing.allocator,
         &loop,
         .{
@@ -365,7 +369,7 @@ test "runtime keeps restricted globals unavailable" {
     var host = host_api.Context{
         .allocator = std.testing.allocator,
         .loop = &loop,
-        .sessions = &manager,
+        .processes = &manager,
         .sink = manager.sink,
     };
     var runtime = try Runtime.init(std.testing.allocator, &host);
@@ -390,7 +394,7 @@ test "runtime resumes coroutine after sleep" {
     var loop = try xev.Loop.init(.{});
     defer loop.deinit();
 
-    var manager = @import("session.zig").Manager.init(
+    var manager = @import("process.zig").Manager.init(
         std.testing.allocator,
         &loop,
         .{
@@ -409,7 +413,7 @@ test "runtime resumes coroutine after sleep" {
     var host = host_api.Context{
         .allocator = std.testing.allocator,
         .loop = &loop,
-        .sessions = &manager,
+        .processes = &manager,
         .sink = manager.sink,
     };
     var runtime = try Runtime.init(std.testing.allocator, &host);

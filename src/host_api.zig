@@ -1,6 +1,6 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
-const session = @import("session.zig");
+const process = @import("process.zig");
 const transport = @import("transport.zig");
 const xev = @import("xev");
 
@@ -27,8 +27,8 @@ pub const WakeRequest = struct {
 pub const Context = struct {
     allocator: std.mem.Allocator,
     loop: *xev.Loop,
-    sessions: *session.Manager,
-    sink: session.Sink,
+    processes: *process.Manager,
+    sink: process.Sink,
 
     pub fn scheduleWake(
         self: *Context,
@@ -45,8 +45,8 @@ pub const Context = struct {
         request.timer.run(self.loop, &request.completion, delay_ms, WakeRequest, request, onWake);
     }
 
-    pub fn collectSummaries(self: *Context, allocator: std.mem.Allocator) std.mem.Allocator.Error![]protocol.SessionSummary {
-        return self.sessions.collectSummaries(allocator);
+    pub fn collectSummaries(self: *Context, allocator: std.mem.Allocator) std.mem.Allocator.Error![]protocol.ProcessSummary {
+        return self.processes.collectSummaries(allocator);
     }
 
     pub fn sendControl(self: *Context, message: protocol.ControlMessage) void {

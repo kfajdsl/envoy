@@ -2,7 +2,7 @@ const std = @import("std");
 const host_api = @import("host_api.zig");
 const lua_runtime = @import("lua_runtime.zig");
 const protocol = @import("protocol.zig");
-const session = @import("session.zig");
+const process = @import("process.zig");
 const transport = @import("transport.zig");
 const xev = @import("xev");
 
@@ -24,7 +24,7 @@ pub const Daemon = struct {
     listener_fd: std.posix.fd_t,
     listener_stream: xev.Stream,
     listener_completion: xev.Completion = undefined,
-    sessions: session.Manager,
+    processes: process.Manager,
     host: host_api.Context,
     lua_runtime: lua_runtime.Runtime,
     client: ?*ClientConnection = null,
@@ -53,28 +53,28 @@ pub const Daemon = struct {
             .loop = loop,
             .listener_fd = listener_fd,
             .listener_stream = xev.Stream.initFd(listener_fd),
-            .sessions = undefined,
+            .processes = undefined,
             .host = undefined,
             .lua_runtime = undefined,
         };
 
-        daemon.sessions = session.Manager.init(
+        daemon.processes = process.Manager.init(
             allocator,
             &daemon.loop,
             .{
                 .context = daemon,
-                .sendControl = onSessionControl,
-                .sendStream = onSessionStream,
+                .sendControl = onProcessControl,
+                .sendStream = onProcessStream,
             },
             options.replay_capacity,
         );
-        errdefer daemon.sessions.deinit();
+        errdefer daemon.processes.deinit();
 
         daemon.host = .{
             .allocator = allocator,
             .loop = &daemon.loop,
-            .sessions = &daemon.sessions,
-            .sink = daemon.sessions.sink,
+            .processes = &daemon.processes,
+            .sink = daemon.processes.sink,
         };
 
         daemon.lua_runtime = try lua_runtime.Runtime.init(allocator, &daemon.host);
@@ -90,7 +90,7 @@ pub const Daemon = struct {
         }
 
         self.lua_runtime.deinit();
-        self.sessions.deinit();
+        self.processes.deinit();
         self.listener_stream.deinit();
         std.posix.close(self.listener_fd);
         self.loop.deinit();
@@ -129,7 +129,7 @@ pub const Daemon = struct {
         );
     }
 
-    fn onSessionControl(context: *anyopaque, message: protocol.ControlMessage) void {
+    fn onProcessControl(context: *anyopaque, message: protocol.ControlMessage) void {
         const self: *Daemon = @ptrCast(@alignCast(context));
         const client = self.client orelse return;
         if (!client.handshake_complete or client.close_requested) {
@@ -139,7 +139,7 @@ pub const Daemon = struct {
         client.sendControl(message, .none);
     }
 
-    fn onSessionStream(context: *anyopaque, stream_id: transport.StreamId, payload: []const u8) void {
+    fn onProcessStream(context: *anyopaque, stream_id: transport.StreamId, payload: []const u8) void {
         const self: *Daemon = @ptrCast(@alignCast(context));
         const client = self.client orelse return;
         if (!client.handshake_complete or client.close_requested) {
@@ -301,7 +301,7 @@ const ClientConnection = struct {
             return;
         }
 
-        self.daemon.sessions.handleInboundStreamData(stream_id, payload) catch |err| {
+        self.daemon.processes.handleInboundStreamData(stream_id, payload) catch |err| {
             self.sendControl(.{ .failure = .{
                 .request_id = null,
                 .message = @errorName(err),
@@ -365,7 +365,7 @@ const ClientConnection = struct {
                     } }, .none);
                 };
             },
-            .list_sessions => |payload| {
+            .list_processes => |payload| {
                 var arena = std.heap.ArenaAllocator.init(self.allocator);
                 defer arena.deinit();
 
@@ -376,15 +376,16 @@ const ClientConnection = struct {
                     } }, .none);
                     return;
                 };
-                self.sendControl(.{ .sessions = .{
+                self.sendControl(.{ .processes = .{
                     .request_id = payload.request_id,
-                    .sessions = summaries,
+                    .processes = summaries,
                 } }, .none);
             },
-            .create_session => |payload| {
-                const session_id = self.daemon.sessions.createSession(.{
+            .create_process => |payload| {
+                const process_id = self.daemon.processes.createProcess(.{
                     .argv = payload.argv,
                     .cwd = payload.cwd,
+                    .io_mode = if (payload.pty) .pty else .pipe,
                 }) catch |err| {
                     self.sendControl(.{ .failure = .{
                         .request_id = payload.request_id,
@@ -392,13 +393,13 @@ const ClientConnection = struct {
                     } }, .none);
                     return;
                 };
-                self.sendControl(.{ .session_created = .{
+                self.sendControl(.{ .process_created = .{
                     .request_id = payload.request_id,
-                    .session_id = session_id,
+                    .process_id = process_id,
                 } }, .none);
             },
-            .resize_session => |payload| {
-                self.daemon.sessions.resizeSession(payload.session_id, payload.rows, payload.cols) catch |err| {
+            .resize_process => |payload| {
+                self.daemon.processes.resizeProcess(payload.process_id, payload.rows, payload.cols) catch |err| {
                     self.sendControl(.{ .failure = .{
                         .request_id = payload.request_id,
                         .message = @errorName(err),
@@ -407,11 +408,11 @@ const ClientConnection = struct {
                 };
                 self.sendControl(.{ .ok = .{
                     .request_id = payload.request_id,
-                    .message = "session resized",
+                    .message = "process resized",
                 } }, .none);
             },
             .open_stream => |payload| {
-                self.daemon.sessions.attachStream(payload.session_id, payload.stream_id, payload.replay_bytes) catch |err| {
+                self.daemon.processes.attachStream(payload.process_id, payload.stream_id) catch |err| {
                     self.sendControl(.{ .failure = .{
                         .request_id = payload.request_id,
                         .message = @errorName(err),
@@ -422,11 +423,12 @@ const ClientConnection = struct {
                     .request_id = payload.request_id,
                     .stream_id = payload.stream_id,
                     .kind = payload.kind,
-                    .session_id = payload.session_id,
+                    .process_id = payload.process_id,
                 } }, .none);
+                self.daemon.processes.replayStream(payload.process_id, payload.stream_id, payload.replay_bytes) catch {};
             },
             .close_stream => |payload| {
-                self.daemon.sessions.closeStreamBinding(payload.stream_id);
+                self.daemon.processes.closeStreamBinding(payload.stream_id);
                 self.sendControl(.{ .ok = .{
                     .request_id = payload.request_id,
                     .message = "stream closed",
@@ -437,11 +439,11 @@ const ClientConnection = struct {
             .ok,
             .failure,
             .lua_result,
-            .sessions,
-            .session_created,
+            .processes,
+            .process_created,
             .stream_opened,
             .stream_closed,
-            .session_exited,
+            .process_exited,
             => self.sendControl(.{ .failure = .{
                 .request_id = null,
                 .message = "unexpected control message for daemon",
@@ -512,7 +514,7 @@ const ClientConnection = struct {
         }
 
         self.close_requested = true;
-        self.daemon.sessions.detachAllStreams();
+        self.daemon.processes.detachAllStreams();
         self.daemon.lua_runtime.cancelConnectionTasks(self.id);
         if (self.pending_writes == 0) {
             self.scheduleFinalize();

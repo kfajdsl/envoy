@@ -10,6 +10,8 @@ const c = @cImport({
     @cInclude("unistd.h");
 });
 
+pub const IoMode = enum { pty, pipe };
+
 pub const Sink = struct {
     context: *anyopaque,
     sendControl: *const fn (context: *anyopaque, message: protocol.ControlMessage) void,
@@ -19,19 +21,22 @@ pub const Sink = struct {
 pub const CreateOptions = struct {
     argv: []const []const u8,
     cwd: ?[]const u8 = null,
+    io_mode: IoMode = .pty,
 };
 
-pub const SessionError = error{
+pub const ProcessError = error{
     InvalidCommand,
     UnsupportedPlatform,
     OpenPtyFailed,
+    PipeFailed,
     ForkFailed,
-    UnknownSession,
+    UnknownProcess,
     UnknownStream,
-    SessionExited,
+    ProcessExited,
     StreamAlreadyBound,
     StreamAlreadyAttached,
     ResizeFailed,
+    NotPtyProcess,
 };
 
 const Winsize = extern struct {
@@ -56,9 +61,9 @@ pub const Manager = struct {
     loop: *xev.Loop,
     sink: Sink,
     replay_capacity: usize,
-    next_session_id: u64 = 1,
-    sessions: std.AutoHashMap(u64, *Session),
-    stream_bindings: std.AutoHashMap(transport.StreamId, *Session),
+    next_process_id: u64 = 1,
+    processes: std.AutoHashMap(u64, *Process),
+    stream_bindings: std.AutoHashMap(transport.StreamId, *Process),
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -71,24 +76,24 @@ pub const Manager = struct {
             .loop = loop,
             .sink = sink,
             .replay_capacity = replay_capacity,
-            .sessions = std.AutoHashMap(u64, *Session).init(allocator),
-            .stream_bindings = std.AutoHashMap(transport.StreamId, *Session).init(allocator),
+            .processes = std.AutoHashMap(u64, *Process).init(allocator),
+            .stream_bindings = std.AutoHashMap(transport.StreamId, *Process).init(allocator),
         };
     }
 
     pub fn deinit(self: *Manager) void {
-        var iterator = self.sessions.iterator();
+        var iterator = self.processes.iterator();
         while (iterator.next()) |entry| {
-            const session = entry.value_ptr.*;
-            session.deinit();
-            self.allocator.destroy(session);
+            const proc = entry.value_ptr.*;
+            proc.deinit();
+            self.allocator.destroy(proc);
         }
 
         self.stream_bindings.deinit();
-        self.sessions.deinit();
+        self.processes.deinit();
     }
 
-    pub fn createSession(self: *Manager, options: CreateOptions) !u64 {
+    pub fn createProcess(self: *Manager, options: CreateOptions) !u64 {
         if (options.argv.len == 0) {
             return error.InvalidCommand;
         }
@@ -97,27 +102,26 @@ pub const Manager = struct {
             else => return error.UnsupportedPlatform,
         }
 
-        const session_id = self.next_session_id;
-        self.next_session_id += 1;
+        const process_id = self.next_process_id;
+        self.next_process_id += 1;
 
-        const session = try Session.create(self, session_id, options);
-        try self.sessions.put(session_id, session);
-        session.armRead();
-        session.armWait();
-        return session_id;
+        const proc = try Process.create(self, process_id, options);
+        try self.processes.put(process_id, proc);
+        proc.armRead();
+        proc.armWait();
+        return process_id;
     }
 
-    pub fn resizeSession(self: *Manager, session_id: u64, rows: u16, cols: u16) SessionError!void {
-        const session = self.sessions.get(session_id) orelse return error.UnknownSession;
-        try session.resize(rows, cols);
+    pub fn resizeProcess(self: *Manager, process_id: u64, rows: u16, cols: u16) ProcessError!void {
+        const proc = self.processes.get(process_id) orelse return error.UnknownProcess;
+        try proc.resize(rows, cols);
     }
 
     pub fn attachStream(
         self: *Manager,
-        session_id: u64,
+        process_id: u64,
         stream_id: transport.StreamId,
-        replay_bytes: usize,
-    ) (SessionError || std.mem.Allocator.Error)!void {
+    ) (ProcessError || std.mem.Allocator.Error)!void {
         if (stream_id == transport.control_stream_id) {
             return error.StreamAlreadyBound;
         }
@@ -126,24 +130,32 @@ pub const Manager = struct {
             return error.StreamAlreadyBound;
         }
 
-        const session = self.sessions.get(session_id) orelse return error.UnknownSession;
-        if (session.attached_stream_id) |existing| {
+        const proc = self.processes.get(process_id) orelse return error.UnknownProcess;
+        if (proc.attached_stream_id) |existing| {
             if (existing != stream_id) {
                 return error.StreamAlreadyAttached;
             }
             return;
         }
 
-        try self.stream_bindings.put(stream_id, session);
-        session.attached_stream_id = stream_id;
+        try self.stream_bindings.put(stream_id, proc);
+        proc.attached_stream_id = stream_id;
+    }
 
-        if (replay_bytes > 0) {
-            const replay = try session.replay.copyTail(self.allocator, replay_bytes);
-            defer self.allocator.free(replay);
+    pub fn replayStream(
+        self: *Manager,
+        process_id: u64,
+        stream_id: transport.StreamId,
+        replay_bytes: usize,
+    ) std.mem.Allocator.Error!void {
+        if (replay_bytes == 0) return;
+        const proc = self.processes.get(process_id) orelse return;
 
-            if (replay.len > 0) {
-                self.sink.sendStream(self.sink.context, stream_id, replay);
-            }
+        const replay = try proc.replay.copyTail(self.allocator, replay_bytes);
+        defer self.allocator.free(replay);
+
+        if (replay.len > 0) {
+            self.sink.sendStream(self.sink.context, stream_id, replay);
         }
     }
 
@@ -163,32 +175,33 @@ pub const Manager = struct {
         self: *Manager,
         stream_id: transport.StreamId,
         payload: []const u8,
-    ) (SessionError || std.mem.Allocator.Error)!void {
-        const session = self.stream_bindings.get(stream_id) orelse return error.UnknownStream;
-        if (session.exit_status != null) {
-            return error.SessionExited;
+    ) (ProcessError || std.mem.Allocator.Error)!void {
+        const proc = self.stream_bindings.get(stream_id) orelse return error.UnknownStream;
+        if (proc.exit_status != null) {
+            return error.ProcessExited;
         }
-        try session.queueInput(payload);
+        try proc.queueInput(payload);
     }
 
-    pub fn collectSummaries(self: *Manager, allocator: std.mem.Allocator) std.mem.Allocator.Error![]protocol.SessionSummary {
-        const summaries = try allocator.alloc(protocol.SessionSummary, self.sessions.count());
+    pub fn collectSummaries(self: *Manager, allocator: std.mem.Allocator) std.mem.Allocator.Error![]protocol.ProcessSummary {
+        const summaries = try allocator.alloc(protocol.ProcessSummary, self.processes.count());
         var index: usize = 0;
-        var iterator = self.sessions.iterator();
+        var iterator = self.processes.iterator();
         while (iterator.next()) |entry| : (index += 1) {
-            const session = entry.value_ptr.*;
-            const command = try allocator.alloc([]const u8, session.argv.len);
-            for (command, session.argv) |*out, arg| {
+            const proc = entry.value_ptr.*;
+            const command = try allocator.alloc([]const u8, proc.argv.len);
+            for (command, proc.argv) |*out, arg| {
                 out.* = arg;
             }
 
             summaries[index] = .{
-                .id = session.id,
-                .attached_stream = session.attached_stream_id,
-                .running = session.exit_status == null,
-                .exit_status = session.exit_status,
-                .tty_name = session.tty_name,
-                .cwd = session.cwd,
+                .id = proc.id,
+                .attached_stream = proc.attached_stream_id,
+                .running = proc.exit_status == null,
+                .exit_status = proc.exit_status,
+                .has_pty = proc.io_mode == .pty,
+                .tty_name = proc.tty_name,
+                .cwd = proc.cwd,
                 .command = command,
             };
         }
@@ -196,9 +209,9 @@ pub const Manager = struct {
     }
 
     fn detachStream(self: *Manager, stream_id: transport.StreamId, reason: ?[]const u8) void {
-        const session = self.stream_bindings.get(stream_id) orelse return;
+        const proc = self.stream_bindings.get(stream_id) orelse return;
         _ = self.stream_bindings.remove(stream_id);
-        session.attached_stream_id = null;
+        proc.attached_stream_id = null;
         if (reason) |message| {
             self.sink.sendControl(self.sink.context, .{ .stream_closed = .{
                 .stream_id = stream_id,
@@ -208,21 +221,24 @@ pub const Manager = struct {
     }
 };
 
-const Session = struct {
+const Process = struct {
     allocator: std.mem.Allocator,
     manager: *Manager,
     id: u64,
     argv: [][]u8,
     cwd: ?[]u8,
-    tty_name: []u8,
+    io_mode: IoMode,
+    tty_name: ?[]u8,
     started_at_ns: i128,
     resize_history: std.ArrayList(Winsize),
     attached_stream_id: ?transport.StreamId = null,
     exit_status: ?u32 = null,
-    master_fd: std.posix.fd_t,
+    read_fd: std.posix.fd_t,
+    write_fd: std.posix.fd_t,
     child_pid: std.posix.pid_t,
-    pty_stream: xev.Stream,
-    process: xev.Process,
+    read_stream: xev.Stream,
+    write_stream: xev.Stream,
+    xev_process: xev.Process,
     replay: ReplayBuffer,
     write_queue: xev.WriteQueue = .{},
     read_completion: xev.Completion = undefined,
@@ -231,11 +247,11 @@ const Session = struct {
 
     fn create(
         manager: *Manager,
-        session_id: u64,
+        process_id: u64,
         options: CreateOptions,
-    ) !*Session {
-        const session = try manager.allocator.create(Session);
-        errdefer manager.allocator.destroy(session);
+    ) !*Process {
+        const proc = try manager.allocator.create(Process);
+        errdefer manager.allocator.destroy(proc);
 
         const argv = try dupeStringSlice(manager.allocator, options.argv);
         errdefer freeStringSlice(manager.allocator, argv);
@@ -243,38 +259,49 @@ const Session = struct {
         const cwd = if (options.cwd) |value| try manager.allocator.dupe(u8, value) else null;
         errdefer if (cwd) |value| manager.allocator.free(value);
 
-        const spawned = try spawnPty(manager.allocator, argv, cwd);
+        const spawned = switch (options.io_mode) {
+            .pty => try spawnPty(manager.allocator, argv, cwd),
+            .pipe => try spawnPipe(manager.allocator, argv, cwd),
+        };
         errdefer {
-            std.posix.close(spawned.master_fd);
-            manager.allocator.free(spawned.tty_name);
+            std.posix.close(spawned.read_fd);
+            if (spawned.write_fd != spawned.read_fd) {
+                std.posix.close(spawned.write_fd);
+            }
+            if (spawned.tty_name) |name| manager.allocator.free(name);
         }
 
         var resize_history: std.ArrayList(Winsize) = .empty;
         errdefer resize_history.deinit(manager.allocator);
-        try resize_history.append(manager.allocator, spawned.initial_size);
+        if (spawned.initial_size) |size| {
+            try resize_history.append(manager.allocator, size);
+        }
 
-        var process = try xev.Process.init(spawned.pid);
-        errdefer process.deinit();
+        var xev_process = try xev.Process.init(spawned.pid);
+        errdefer xev_process.deinit();
 
-        session.* = .{
+        proc.* = .{
             .allocator = manager.allocator,
             .manager = manager,
-            .id = session_id,
+            .id = process_id,
             .argv = argv,
             .cwd = cwd,
+            .io_mode = options.io_mode,
             .tty_name = spawned.tty_name,
             .started_at_ns = std.time.nanoTimestamp(),
             .resize_history = resize_history,
-            .master_fd = spawned.master_fd,
+            .read_fd = spawned.read_fd,
+            .write_fd = spawned.write_fd,
             .child_pid = spawned.pid,
-            .pty_stream = xev.Stream.initFd(spawned.master_fd),
-            .process = process,
+            .read_stream = xev.Stream.initFd(spawned.read_fd),
+            .write_stream = xev.Stream.initFd(spawned.write_fd),
+            .xev_process = xev_process,
             .replay = ReplayBuffer.init(manager.allocator, manager.replay_capacity),
         };
-        return session;
+        return proc;
     }
 
-    fn deinit(self: *Session) void {
+    fn deinit(self: *Process) void {
         if (self.attached_stream_id) |stream_id| {
             self.manager.detachStream(stream_id, null);
         }
@@ -283,38 +310,46 @@ const Session = struct {
             _ = c.kill(self.child_pid, c.SIGTERM);
         }
 
-        self.process.deinit();
-        std.posix.close(self.master_fd);
-        self.pty_stream.deinit();
+        self.xev_process.deinit();
+        self.read_stream.deinit();
+        std.posix.close(self.read_fd);
+        if (self.write_fd != self.read_fd) {
+            self.write_stream.deinit();
+            std.posix.close(self.write_fd);
+        }
         self.replay.deinit();
         self.resize_history.deinit(self.allocator);
-        self.allocator.free(self.tty_name);
-        if (self.cwd) |cwd| self.allocator.free(cwd);
+        if (self.tty_name) |name| self.allocator.free(name);
+        if (self.cwd) |value| self.allocator.free(value);
         freeStringSlice(self.allocator, self.argv);
     }
 
-    fn armRead(self: *Session) void {
-        self.pty_stream.read(
+    fn armRead(self: *Process) void {
+        self.read_stream.read(
             self.manager.loop,
             &self.read_completion,
             .{ .slice = &self.read_buffer },
-            Session,
+            Process,
             self,
             onRead,
         );
     }
 
-    fn armWait(self: *Session) void {
-        self.process.wait(
+    fn armWait(self: *Process) void {
+        self.xev_process.wait(
             self.manager.loop,
             &self.process_completion,
-            Session,
+            Process,
             self,
             onWait,
         );
     }
 
-    fn resize(self: *Session, rows: u16, cols: u16) SessionError!void {
+    fn resize(self: *Process, rows: u16, cols: u16) ProcessError!void {
+        if (self.io_mode != .pty) {
+            return error.NotPtyProcess;
+        }
+
         var size = Winsize{
             .ws_row = rows,
             .ws_col = cols,
@@ -322,16 +357,16 @@ const Session = struct {
             .ws_ypixel = rows * 16,
         };
 
-        if (c.ioctl(self.master_fd, c.TIOCSWINSZ, &size) < 0) {
+        if (c.ioctl(self.read_fd, c.TIOCSWINSZ, &size) < 0) {
             return error.ResizeFailed;
         }
 
         self.resize_history.append(self.allocator, size) catch |err| {
-            std.log.warn("failed to record resize history for session {}: {s}", .{ self.id, @errorName(err) });
+            std.log.warn("failed to record resize history for process {}: {s}", .{ self.id, @errorName(err) });
         };
     }
 
-    fn queueInput(self: *Session, payload: []const u8) std.mem.Allocator.Error!void {
+    fn queueInput(self: *Process, payload: []const u8) std.mem.Allocator.Error!void {
         const pending = try self.allocator.create(PendingWrite);
         errdefer self.allocator.destroy(pending);
 
@@ -339,11 +374,11 @@ const Session = struct {
         errdefer self.allocator.free(bytes);
 
         pending.* = .{
-            .session = self,
+            .proc = self,
             .bytes = bytes,
         };
 
-        self.pty_stream.queueWrite(
+        self.write_stream.queueWrite(
             self.manager.loop,
             &self.write_queue,
             &pending.request,
@@ -355,19 +390,19 @@ const Session = struct {
     }
 
     fn onRead(
-        session_opt: ?*Session,
+        proc_opt: ?*Process,
         _: *xev.Loop,
         _: *xev.Completion,
         _: xev.Stream,
         buffer: xev.ReadBuffer,
         result: xev.ReadError!usize,
     ) xev.CallbackAction {
-        const session = session_opt.?;
+        const proc = proc_opt.?;
         const bytes_read = result catch |err| {
             if (err == error.EOF) {
                 return .disarm;
             }
-            std.log.warn("pty read failed for session {}: {s}", .{ session.id, @errorName(err) });
+            std.log.warn("read failed for process {}: {s}", .{ proc.id, @errorName(err) });
             return .disarm;
         };
 
@@ -380,37 +415,37 @@ const Session = struct {
             .array => |array| array[0..bytes_read],
         };
 
-        session.replay.append(chunk) catch |err| {
-            std.log.warn("failed to append replay data for session {}: {s}", .{ session.id, @errorName(err) });
+        proc.replay.append(chunk) catch |err| {
+            std.log.warn("failed to append replay data for process {}: {s}", .{ proc.id, @errorName(err) });
         };
 
-        if (session.attached_stream_id) |stream_id| {
-            session.manager.sink.sendStream(session.manager.sink.context, stream_id, chunk);
+        if (proc.attached_stream_id) |stream_id| {
+            proc.manager.sink.sendStream(proc.manager.sink.context, stream_id, chunk);
         }
 
         return .rearm;
     }
 
     fn onWait(
-        session_opt: ?*Session,
+        proc_opt: ?*Process,
         _: *xev.Loop,
         _: *xev.Completion,
         result: xev.Process.WaitError!u32,
     ) xev.CallbackAction {
-        const session = session_opt.?;
+        const proc = proc_opt.?;
         const exit_status = result catch |err| {
-            std.log.warn("process wait failed for session {}: {s}", .{ session.id, @errorName(err) });
+            std.log.warn("process wait failed for process {}: {s}", .{ proc.id, @errorName(err) });
             return .disarm;
         };
 
-        session.exit_status = exit_status;
-        session.manager.sink.sendControl(session.manager.sink.context, .{ .session_exited = .{
-            .session_id = session.id,
+        proc.exit_status = exit_status;
+        proc.manager.sink.sendControl(proc.manager.sink.context, .{ .process_exited = .{
+            .process_id = proc.id,
             .exit_status = exit_status,
         } });
 
-        if (session.attached_stream_id) |stream_id| {
-            session.manager.detachStream(stream_id, "session exited");
+        if (proc.attached_stream_id) |stream_id| {
+            proc.manager.detachStream(stream_id, "process exited");
         }
 
         return .disarm;
@@ -426,12 +461,12 @@ const Session = struct {
     ) xev.CallbackAction {
         const pending = pending_opt.?;
         defer {
-            pending.session.allocator.free(pending.bytes);
-            pending.session.allocator.destroy(pending);
+            pending.proc.allocator.free(pending.bytes);
+            pending.proc.allocator.destroy(pending);
         }
 
         _ = result catch |err| {
-            std.log.warn("pty write failed for session {}: {s}", .{ pending.session.id, @errorName(err) });
+            std.log.warn("write failed for process {}: {s}", .{ pending.proc.id, @errorName(err) });
             return .disarm;
         };
 
@@ -440,7 +475,7 @@ const Session = struct {
 };
 
 const PendingWrite = struct {
-    session: *Session,
+    proc: *Process,
     request: xev.WriteRequest = undefined,
     bytes: []u8,
 };
@@ -492,11 +527,12 @@ const ReplayBuffer = struct {
     }
 };
 
-const SpawnedSession = struct {
-    master_fd: std.posix.fd_t,
+const SpawnResult = struct {
+    read_fd: std.posix.fd_t,
+    write_fd: std.posix.fd_t,
     pid: std.posix.pid_t,
-    tty_name: []u8,
-    initial_size: Winsize,
+    tty_name: ?[]u8,
+    initial_size: ?Winsize,
 };
 
 const ExecArgs = struct {
@@ -514,7 +550,7 @@ fn spawnPty(
     allocator: std.mem.Allocator,
     argv: []const []const u8,
     cwd: ?[]const u8,
-) (SessionError || std.mem.Allocator.Error)!SpawnedSession {
+) (ProcessError || std.mem.Allocator.Error)!SpawnResult {
     var size = Winsize{
         .ws_row = 24,
         .ws_col = 80,
@@ -547,19 +583,63 @@ fn spawnPty(
 
     const fork_result = std.posix.fork() catch return error.ForkFailed;
     if (fork_result == 0) {
-        childExec(master_fd, slave_fd, exec_args, cwd_z);
+        childExecPty(master_fd, slave_fd, exec_args, cwd_z);
     }
 
     std.posix.close(slave_fd);
     return .{
-        .master_fd = master_fd,
+        .read_fd = master_fd,
+        .write_fd = master_fd,
         .pid = fork_result,
         .tty_name = tty_name,
         .initial_size = size,
     };
 }
 
-fn childExec(
+fn spawnPipe(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    cwd: ?[]const u8,
+) (ProcessError || std.mem.Allocator.Error)!SpawnResult {
+    var stdin_fds: [2]c_int = undefined;
+    var stdout_fds: [2]c_int = undefined;
+
+    if (c.pipe(@ptrCast(&stdin_fds)) < 0) return error.PipeFailed;
+    errdefer {
+        _ = c.close(stdin_fds[0]);
+        _ = c.close(stdin_fds[1]);
+    }
+
+    if (c.pipe(@ptrCast(&stdout_fds)) < 0) return error.PipeFailed;
+    errdefer {
+        _ = c.close(stdout_fds[0]);
+        _ = c.close(stdout_fds[1]);
+    }
+
+    const exec_args = try buildExecArgs(allocator, argv);
+    defer exec_args.deinit(allocator);
+
+    const cwd_z = if (cwd) |value| try allocator.dupeZ(u8, value) else null;
+    defer if (cwd_z) |value| allocator.free(value);
+
+    const fork_result = std.posix.fork() catch return error.ForkFailed;
+    if (fork_result == 0) {
+        childExecPipe(stdin_fds, stdout_fds, exec_args, cwd_z);
+    }
+
+    _ = c.close(stdin_fds[0]);
+    _ = c.close(stdout_fds[1]);
+
+    return .{
+        .read_fd = stdout_fds[0],
+        .write_fd = stdin_fds[1],
+        .pid = fork_result,
+        .tty_name = null,
+        .initial_size = null,
+    };
+}
+
+fn childExecPty(
     master_fd: std.posix.fd_t,
     slave_fd: std.posix.fd_t,
     exec_args: ExecArgs,
@@ -574,6 +654,31 @@ fn childExec(
     if (slave_fd > c.STDERR_FILENO) {
         _ = c.close(slave_fd);
     }
+
+    if (cwd) |path| {
+        if (c.chdir(path.ptr) < 0) {
+            c._exit(127);
+        }
+    }
+
+    const file = exec_args.argv[0] orelse c._exit(127);
+    _ = c.execvp(file, @ptrCast(exec_args.argv.ptr));
+    c._exit(127);
+}
+
+fn childExecPipe(
+    stdin_fds: [2]c_int,
+    stdout_fds: [2]c_int,
+    exec_args: ExecArgs,
+    cwd: ?[:0]u8,
+) noreturn {
+    _ = c.close(stdin_fds[1]);
+    _ = c.close(stdout_fds[0]);
+    _ = c.dup2(stdin_fds[0], c.STDIN_FILENO);
+    _ = c.dup2(stdout_fds[1], c.STDOUT_FILENO);
+    _ = c.dup2(stdout_fds[1], c.STDERR_FILENO);
+    if (stdin_fds[0] > c.STDERR_FILENO) _ = c.close(stdin_fds[0]);
+    if (stdout_fds[1] > c.STDERR_FILENO) _ = c.close(stdout_fds[1]);
 
     if (cwd) |path| {
         if (c.chdir(path.ptr) < 0) {
@@ -646,7 +751,7 @@ test "replay buffer truncates to configured size" {
     try std.testing.expectEqualStrings("world", replay.bytes.items);
 }
 
-test "manager replays buffered session output on attach" {
+test "manager replays buffered process output on attach" {
     switch (builtin.os.tag) {
         .linux, .macos => {},
         else => return error.SkipZigTest,
@@ -671,17 +776,18 @@ test "manager replays buffered session output on attach" {
     defer manager.deinit();
 
     const argv = [_][]const u8{ "/bin/sh", "-lc", "printf replay-data" };
-    const session_id = try manager.createSession(.{ .argv = &argv });
+    const process_id = try manager.createProcess(.{ .argv = &argv });
 
     try loop.run(.until_done);
-    try manager.attachStream(session_id, 17, 1024);
+    try manager.attachStream(process_id, 17);
+    try manager.replayStream(process_id, 17, 1024);
 
     const replay = try collectStreamPayload(std.testing.allocator, &sink, 17);
     defer std.testing.allocator.free(replay);
 
     try std.testing.expectEqualStrings("replay-data", replay);
-    try std.testing.expectEqual(@as(usize, 1), sink.session_exits.items.len);
-    try std.testing.expectEqual(session_id, sink.session_exits.items[0].session_id);
+    try std.testing.expectEqual(@as(usize, 1), sink.process_exits.items.len);
+    try std.testing.expectEqual(process_id, sink.process_exits.items[0].process_id);
 }
 
 test "manager routes attached PTY stream input and output" {
@@ -709,8 +815,8 @@ test "manager routes attached PTY stream input and output" {
     defer manager.deinit();
 
     const argv = [_][]const u8{ "/bin/sh", "-lc", "stty -echo; read line; printf %s \"$line\"" };
-    const session_id = try manager.createSession(.{ .argv = &argv });
-    try manager.attachStream(session_id, 23, 0);
+    const process_id = try manager.createProcess(.{ .argv = &argv });
+    try manager.attachStream(process_id, 23);
     try manager.handleInboundStreamData(23, "stream-check\n");
     try loop.run(.until_done);
 
@@ -718,14 +824,52 @@ test "manager routes attached PTY stream input and output" {
     defer std.testing.allocator.free(output);
 
     try std.testing.expect(std.mem.indexOf(u8, output, "stream-check") != null);
-    try std.testing.expectEqual(@as(usize, 1), sink.session_exits.items.len);
-    try std.testing.expectEqual(session_id, sink.session_exits.items[0].session_id);
+    try std.testing.expectEqual(@as(usize, 1), sink.process_exits.items.len);
+    try std.testing.expectEqual(process_id, sink.process_exits.items[0].process_id);
+}
+
+test "pipe mode captures output without PTY" {
+    switch (builtin.os.tag) {
+        .linux, .macos => {},
+        else => return error.SkipZigTest,
+    }
+
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+
+    var sink = TestSink.init(std.testing.allocator);
+    defer sink.deinit();
+
+    var manager = Manager.init(
+        std.testing.allocator,
+        &loop,
+        .{
+            .context = &sink,
+            .sendControl = testSendControl,
+            .sendStream = testSendStream,
+        },
+        1024,
+    );
+    defer manager.deinit();
+
+    const argv = [_][]const u8{ "/bin/sh", "-c", "printf pipe-output" };
+    const process_id = try manager.createProcess(.{ .argv = &argv, .io_mode = .pipe });
+
+    try loop.run(.until_done);
+    try manager.attachStream(process_id, 42);
+    try manager.replayStream(process_id, 42, 1024);
+
+    const replay = try collectStreamPayload(std.testing.allocator, &sink, 42);
+    defer std.testing.allocator.free(replay);
+
+    try std.testing.expectEqualStrings("pipe-output", replay);
+    try std.testing.expectEqual(@as(usize, 1), sink.process_exits.items.len);
 }
 
 const TestSink = struct {
     allocator: std.mem.Allocator,
     stream_events: std.ArrayList(StreamEvent) = .empty,
-    session_exits: std.ArrayList(SessionExitEvent) = .empty,
+    process_exits: std.ArrayList(ProcessExitEvent) = .empty,
     stream_closes: std.ArrayList(StreamCloseEvent) = .empty,
 
     fn init(allocator: std.mem.Allocator) TestSink {
@@ -744,7 +888,7 @@ const TestSink = struct {
             self.allocator.free(event.reason);
         }
         self.stream_closes.deinit(self.allocator);
-        self.session_exits.deinit(self.allocator);
+        self.process_exits.deinit(self.allocator);
     }
 };
 
@@ -753,8 +897,8 @@ const StreamEvent = struct {
     payload: []u8,
 };
 
-const SessionExitEvent = struct {
-    session_id: u64,
+const ProcessExitEvent = struct {
+    process_id: u64,
     exit_status: u32,
 };
 
@@ -766,8 +910,8 @@ const StreamCloseEvent = struct {
 fn testSendControl(context: *anyopaque, message: protocol.ControlMessage) void {
     const sink: *TestSink = @ptrCast(@alignCast(context));
     switch (message) {
-        .session_exited => |payload| sink.session_exits.append(sink.allocator, .{
-            .session_id = payload.session_id,
+        .process_exited => |payload| sink.process_exits.append(sink.allocator, .{
+            .process_id = payload.process_id,
             .exit_status = payload.exit_status,
         }) catch unreachable,
         .stream_closed => |payload| sink.stream_closes.append(sink.allocator, .{

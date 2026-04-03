@@ -13,28 +13,29 @@ pub const Scalar = union(enum) {
 };
 
 pub const StreamKind = enum {
-    session_io,
+    process_io,
 
     pub fn fromString(value: []const u8) ?StreamKind {
-        if (std.mem.eql(u8, value, "session_io")) {
-            return .session_io;
+        if (std.mem.eql(u8, value, "process_io")) {
+            return .process_io;
         }
         return null;
     }
 
     pub fn asString(self: StreamKind) []const u8 {
         return switch (self) {
-            .session_io => "session_io",
+            .process_io => "process_io",
         };
     }
 };
 
-pub const SessionSummary = struct {
+pub const ProcessSummary = struct {
     id: u64,
     attached_stream: ?transport.StreamId,
     running: bool,
     exit_status: ?u32,
-    tty_name: []const u8,
+    has_pty: bool,
+    tty_name: ?[]const u8,
     cwd: ?[]const u8,
     command: []const []const u8,
 };
@@ -78,25 +79,26 @@ pub const ControlMessage = union(enum) {
         request_id: u64,
         value: Scalar,
     },
-    list_sessions: struct {
+    list_processes: struct {
         request_id: u64,
     },
-    sessions: struct {
+    processes: struct {
         request_id: u64,
-        sessions: []const SessionSummary,
+        processes: []const ProcessSummary,
     },
-    create_session: struct {
+    create_process: struct {
         request_id: u64,
         cwd: ?[]const u8,
         argv: []const []const u8,
+        pty: bool,
     },
-    session_created: struct {
+    process_created: struct {
         request_id: u64,
-        session_id: u64,
+        process_id: u64,
     },
-    resize_session: struct {
+    resize_process: struct {
         request_id: u64,
-        session_id: u64,
+        process_id: u64,
         rows: u16,
         cols: u16,
     },
@@ -104,14 +106,14 @@ pub const ControlMessage = union(enum) {
         request_id: u64,
         stream_id: transport.StreamId,
         kind: StreamKind,
-        session_id: u64,
+        process_id: u64,
         replay_bytes: u32,
     },
     stream_opened: struct {
         request_id: u64,
         stream_id: transport.StreamId,
         kind: StreamKind,
-        session_id: u64,
+        process_id: u64,
     },
     close_stream: struct {
         request_id: u64,
@@ -121,8 +123,8 @@ pub const ControlMessage = union(enum) {
         stream_id: transport.StreamId,
         reason: []const u8,
     },
-    session_exited: struct {
-        session_id: u64,
+    process_exited: struct {
+        process_id: u64,
         exit_status: u32,
     },
 };
@@ -201,20 +203,20 @@ pub fn encode(allocator: std.mem.Allocator, message: ControlMessage) std.mem.All
             try encoder.writeUInt(payload.request_id);
             try encodeScalar(&encoder, payload.value);
         },
-        .list_sessions => |payload| {
+        .list_processes => |payload| {
             try encoder.writeArrayLen(2);
-            try encoder.writeString("list_sessions");
+            try encoder.writeString("list_processes");
             try encoder.writeUInt(payload.request_id);
         },
-        .sessions => |payload| {
+        .processes => |payload| {
             try encoder.writeArrayLen(3);
-            try encoder.writeString("sessions");
+            try encoder.writeString("processes");
             try encoder.writeUInt(payload.request_id);
-            try encodeSessionArray(&encoder, payload.sessions);
+            try encodeProcessArray(&encoder, payload.processes);
         },
-        .create_session => |payload| {
-            try encoder.writeArrayLen(4);
-            try encoder.writeString("create_session");
+        .create_process => |payload| {
+            try encoder.writeArrayLen(5);
+            try encoder.writeString("create_process");
             try encoder.writeUInt(payload.request_id);
             if (payload.cwd) |cwd| {
                 try encoder.writeString(cwd);
@@ -222,18 +224,19 @@ pub fn encode(allocator: std.mem.Allocator, message: ControlMessage) std.mem.All
                 try encoder.writeNil();
             }
             try encodeStringArray(&encoder, payload.argv);
+            try encoder.writeBool(payload.pty);
         },
-        .session_created => |payload| {
+        .process_created => |payload| {
             try encoder.writeArrayLen(3);
-            try encoder.writeString("session_created");
+            try encoder.writeString("process_created");
             try encoder.writeUInt(payload.request_id);
-            try encoder.writeUInt(payload.session_id);
+            try encoder.writeUInt(payload.process_id);
         },
-        .resize_session => |payload| {
+        .resize_process => |payload| {
             try encoder.writeArrayLen(5);
-            try encoder.writeString("resize_session");
+            try encoder.writeString("resize_process");
             try encoder.writeUInt(payload.request_id);
-            try encoder.writeUInt(payload.session_id);
+            try encoder.writeUInt(payload.process_id);
             try encoder.writeUInt(payload.rows);
             try encoder.writeUInt(payload.cols);
         },
@@ -243,7 +246,7 @@ pub fn encode(allocator: std.mem.Allocator, message: ControlMessage) std.mem.All
             try encoder.writeUInt(payload.request_id);
             try encoder.writeInt(payload.stream_id);
             try encoder.writeString(payload.kind.asString());
-            try encoder.writeUInt(payload.session_id);
+            try encoder.writeUInt(payload.process_id);
             try encoder.writeUInt(payload.replay_bytes);
         },
         .stream_opened => |payload| {
@@ -252,7 +255,7 @@ pub fn encode(allocator: std.mem.Allocator, message: ControlMessage) std.mem.All
             try encoder.writeUInt(payload.request_id);
             try encoder.writeInt(payload.stream_id);
             try encoder.writeString(payload.kind.asString());
-            try encoder.writeUInt(payload.session_id);
+            try encoder.writeUInt(payload.process_id);
         },
         .close_stream => |payload| {
             try encoder.writeArrayLen(3);
@@ -266,10 +269,10 @@ pub fn encode(allocator: std.mem.Allocator, message: ControlMessage) std.mem.All
             try encoder.writeInt(payload.stream_id);
             try encoder.writeString(payload.reason);
         },
-        .session_exited => |payload| {
+        .process_exited => |payload| {
             try encoder.writeArrayLen(3);
-            try encoder.writeString("session_exited");
-            try encoder.writeUInt(payload.session_id);
+            try encoder.writeString("process_exited");
+            try encoder.writeUInt(payload.process_id);
             try encoder.writeUInt(payload.exit_status);
         },
     }
@@ -340,35 +343,36 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!Contr
             .request_id = try decoder.readUInt(),
             .value = try decodeScalar(&decoder),
         } };
-    } else if (std.mem.eql(u8, message_type, "list_sessions")) blk: {
+    } else if (std.mem.eql(u8, message_type, "list_processes")) blk: {
         try expectArrayLen(array_len, 2);
-        break :blk .{ .list_sessions = .{
+        break :blk .{ .list_processes = .{
             .request_id = try decoder.readUInt(),
         } };
-    } else if (std.mem.eql(u8, message_type, "sessions")) blk: {
+    } else if (std.mem.eql(u8, message_type, "processes")) blk: {
         try expectArrayLen(array_len, 3);
-        break :blk .{ .sessions = .{
+        break :blk .{ .processes = .{
             .request_id = try decoder.readUInt(),
-            .sessions = try decodeSessionArray(allocator, &decoder),
+            .processes = try decodeProcessArray(allocator, &decoder),
         } };
-    } else if (std.mem.eql(u8, message_type, "create_session")) blk: {
-        try expectArrayLen(array_len, 4);
-        break :blk .{ .create_session = .{
+    } else if (std.mem.eql(u8, message_type, "create_process")) blk: {
+        try expectArrayLen(array_len, 5);
+        break :blk .{ .create_process = .{
             .request_id = try decoder.readUInt(),
             .cwd = try decodeOptionalString(&decoder),
             .argv = try decodeStringArray(allocator, &decoder),
+            .pty = try decoder.readBool(),
         } };
-    } else if (std.mem.eql(u8, message_type, "session_created")) blk: {
+    } else if (std.mem.eql(u8, message_type, "process_created")) blk: {
         try expectArrayLen(array_len, 3);
-        break :blk .{ .session_created = .{
+        break :blk .{ .process_created = .{
             .request_id = try decoder.readUInt(),
-            .session_id = try decoder.readUInt(),
+            .process_id = try decoder.readUInt(),
         } };
-    } else if (std.mem.eql(u8, message_type, "resize_session")) blk: {
+    } else if (std.mem.eql(u8, message_type, "resize_process")) blk: {
         try expectArrayLen(array_len, 5);
-        break :blk .{ .resize_session = .{
+        break :blk .{ .resize_process = .{
             .request_id = try decoder.readUInt(),
-            .session_id = try decoder.readUInt(),
+            .process_id = try decoder.readUInt(),
             .rows = try decodeU16(&decoder),
             .cols = try decodeU16(&decoder),
         } };
@@ -378,7 +382,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!Contr
             .request_id = try decoder.readUInt(),
             .stream_id = try decodeStreamId(&decoder),
             .kind = try decodeStreamKind(&decoder),
-            .session_id = try decoder.readUInt(),
+            .process_id = try decoder.readUInt(),
             .replay_bytes = try decodeU32(&decoder),
         } };
     } else if (std.mem.eql(u8, message_type, "stream_opened")) blk: {
@@ -387,7 +391,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!Contr
             .request_id = try decoder.readUInt(),
             .stream_id = try decodeStreamId(&decoder),
             .kind = try decodeStreamKind(&decoder),
-            .session_id = try decoder.readUInt(),
+            .process_id = try decoder.readUInt(),
         } };
     } else if (std.mem.eql(u8, message_type, "close_stream")) blk: {
         try expectArrayLen(array_len, 3);
@@ -401,10 +405,10 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!Contr
             .stream_id = try decodeStreamId(&decoder),
             .reason = try decoder.readString(),
         } };
-    } else if (std.mem.eql(u8, message_type, "session_exited")) blk: {
+    } else if (std.mem.eql(u8, message_type, "process_exited")) blk: {
         try expectArrayLen(array_len, 3);
-        break :blk .{ .session_exited = .{
-            .session_id = try decoder.readUInt(),
+        break :blk .{ .process_exited = .{
+            .process_id = try decoder.readUInt(),
             .exit_status = try decodeU32(&decoder),
         } };
     } else {
@@ -478,48 +482,54 @@ fn decodeStringArray(allocator: std.mem.Allocator, decoder: *msgpack.Decoder) (D
     return values;
 }
 
-fn encodeSessionArray(encoder: *msgpack.Encoder, sessions: []const SessionSummary) std.mem.Allocator.Error!void {
-    try encoder.writeArrayLen(sessions.len);
-    for (sessions) |session| {
-        try encoder.writeArrayLen(7);
-        try encoder.writeUInt(session.id);
-        if (session.attached_stream) |stream_id| {
+fn encodeProcessArray(encoder: *msgpack.Encoder, processes: []const ProcessSummary) std.mem.Allocator.Error!void {
+    try encoder.writeArrayLen(processes.len);
+    for (processes) |process| {
+        try encoder.writeArrayLen(8);
+        try encoder.writeUInt(process.id);
+        if (process.attached_stream) |stream_id| {
             try encoder.writeInt(stream_id);
         } else {
             try encoder.writeNil();
         }
-        try encoder.writeBool(session.running);
-        if (session.exit_status) |exit_status| {
+        try encoder.writeBool(process.running);
+        if (process.exit_status) |exit_status| {
             try encoder.writeUInt(exit_status);
         } else {
             try encoder.writeNil();
         }
-        try encoder.writeString(session.tty_name);
-        if (session.cwd) |cwd| {
+        try encoder.writeBool(process.has_pty);
+        if (process.tty_name) |tty_name| {
+            try encoder.writeString(tty_name);
+        } else {
+            try encoder.writeNil();
+        }
+        if (process.cwd) |cwd| {
             try encoder.writeString(cwd);
         } else {
             try encoder.writeNil();
         }
-        try encodeStringArray(encoder, session.command);
+        try encodeStringArray(encoder, process.command);
     }
 }
 
-fn decodeSessionArray(allocator: std.mem.Allocator, decoder: *msgpack.Decoder) (DecodeError || std.mem.Allocator.Error)![]SessionSummary {
+fn decodeProcessArray(allocator: std.mem.Allocator, decoder: *msgpack.Decoder) (DecodeError || std.mem.Allocator.Error)![]ProcessSummary {
     const len = try decoder.readArrayLen();
-    const sessions = try allocator.alloc(SessionSummary, len);
-    for (sessions) |*session| {
-        try expectArrayLen(try decoder.readArrayLen(), 7);
-        session.* = .{
+    const processes = try allocator.alloc(ProcessSummary, len);
+    for (processes) |*process| {
+        try expectArrayLen(try decoder.readArrayLen(), 8);
+        process.* = .{
             .id = try decoder.readUInt(),
             .attached_stream = try decodeOptionalStreamId(decoder),
             .running = try decoder.readBool(),
             .exit_status = try decodeOptionalU32(decoder),
-            .tty_name = try decoder.readString(),
+            .has_pty = try decoder.readBool(),
+            .tty_name = try decodeOptionalString(decoder),
             .cwd = try decodeOptionalString(decoder),
             .command = try decodeStringArray(allocator, decoder),
         };
     }
-    return sessions;
+    return processes;
 }
 
 fn decodeOptionalUInt(decoder: *msgpack.Decoder) DecodeError!?u64 {

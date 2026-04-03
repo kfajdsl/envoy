@@ -4,7 +4,7 @@ pub const lua = @import("lua.zig");
 pub const lua_runtime = @import("lua_runtime.zig");
 pub const msgpack = @import("msgpack.zig");
 pub const protocol = @import("protocol.zig");
-pub const session = @import("session.zig");
+pub const process = @import("process.zig");
 pub const transport = @import("transport.zig");
 
 test {
@@ -14,6 +14,6 @@ test {
     _ = lua_runtime;
     _ = msgpack;
     _ = protocol;
-    _ = session;
+    _ = process;
     _ = transport;
 }
