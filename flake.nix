@@ -44,10 +44,27 @@
             rev = libxevRev;
             hash = "sha256-unPr1VwzHUaScXn4fDBXrfgN10ngaE0A8FTXWvKrgVE=";
           };
+
+          eldev = pkgs.stdenvNoCC.mkDerivation {
+            pname = "eldev";
+            version = "1.11";
+            src = pkgs.fetchurl {
+              url = "https://raw.githubusercontent.com/emacs-eldev/eldev/259b7dc9e611028c00d3ac9d736dcedc65978cd5/bin/eldev";
+              hash = "sha256-NETAD15zNPf+skY4SNvCIW0PQRmPmyB/bMmufQfuaq8=";
+            };
+            dontUnpack = true;
+            dontBuild = true;
+            installPhase = ''
+              mkdir -p $out/bin
+              cp $src $out/bin/eldev
+              chmod +x $out/bin/eldev
+            '';
+          };
         in
         {
           default = pkgs.mkShell {
             packages = with pkgs; [
+              eldev
               nixfmt
               zig
               zls
