@@ -4,6 +4,7 @@ lua-5.5.0
 libxev
 zig-out/
 scratch/
+.eldev/
 
 # i have no idea why vscode calva starts in this project but whatever
 .clj-kondo/

@@ -1,0 +1,4 @@
+; -*- no-byte-compile: t; lexical-binding: t; -*-
+
+(eldev-use-package-archive 'melpa)
+(eldev-use-package-archive 'gnu)
