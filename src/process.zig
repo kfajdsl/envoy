@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 const xev = @import("xev");
 
@@ -12,9 +11,21 @@ const c = @cImport({
 
 pub const IoMode = enum { pty, pipe };
 
+pub const ProcessSummary = struct {
+    id: u64,
+    attached_stream: ?transport.StreamId,
+    running: bool,
+    exit_status: ?u32,
+    has_pty: bool,
+    tty_name: ?[]const u8,
+    cwd: ?[]const u8,
+    command: []const []const u8,
+};
+
 pub const Sink = struct {
     context: *anyopaque,
-    sendControl: *const fn (context: *anyopaque, message: protocol.ControlMessage) void,
+    onProcessExit: *const fn (context: *anyopaque, process_id: u64, exit_status: u32) void,
+    onStreamClose: *const fn (context: *anyopaque, stream_id: transport.StreamId, reason: []const u8) void,
     sendStream: *const fn (context: *anyopaque, stream_id: transport.StreamId, payload: []const u8) void,
 };
 
@@ -183,8 +194,8 @@ pub const Manager = struct {
         try proc.queueInput(payload);
     }
 
-    pub fn collectSummaries(self: *Manager, allocator: std.mem.Allocator) std.mem.Allocator.Error![]protocol.ProcessSummary {
-        const summaries = try allocator.alloc(protocol.ProcessSummary, self.processes.count());
+    pub fn collectSummaries(self: *Manager, allocator: std.mem.Allocator) std.mem.Allocator.Error![]ProcessSummary {
+        const summaries = try allocator.alloc(ProcessSummary, self.processes.count());
         var index: usize = 0;
         var iterator = self.processes.iterator();
         while (iterator.next()) |entry| : (index += 1) {
@@ -213,10 +224,7 @@ pub const Manager = struct {
         _ = self.stream_bindings.remove(stream_id);
         proc.attached_stream_id = null;
         if (reason) |message| {
-            self.sink.sendControl(self.sink.context, .{ .stream_closed = .{
-                .stream_id = stream_id,
-                .reason = message,
-            } });
+            self.sink.onStreamClose(self.sink.context, stream_id, message);
         }
     }
 };
@@ -439,10 +447,7 @@ const Process = struct {
         };
 
         proc.exit_status = exit_status;
-        proc.manager.sink.sendControl(proc.manager.sink.context, .{ .process_exited = .{
-            .process_id = proc.id,
-            .exit_status = exit_status,
-        } });
+        proc.manager.sink.onProcessExit(proc.manager.sink.context, proc.id, exit_status);
 
         if (proc.attached_stream_id) |stream_id| {
             proc.manager.detachStream(stream_id, "process exited");
@@ -768,7 +773,8 @@ test "manager replays buffered process output on attach" {
         &loop,
         .{
             .context = &sink,
-            .sendControl = testSendControl,
+            .onProcessExit = testOnProcessExit,
+            .onStreamClose = testOnStreamClose,
             .sendStream = testSendStream,
         },
         1024,
@@ -807,7 +813,8 @@ test "manager routes attached PTY stream input and output" {
         &loop,
         .{
             .context = &sink,
-            .sendControl = testSendControl,
+            .onProcessExit = testOnProcessExit,
+            .onStreamClose = testOnStreamClose,
             .sendStream = testSendStream,
         },
         1024,
@@ -845,7 +852,8 @@ test "pipe mode captures output without PTY" {
         &loop,
         .{
             .context = &sink,
-            .sendControl = testSendControl,
+            .onProcessExit = testOnProcessExit,
+            .onStreamClose = testOnStreamClose,
             .sendStream = testSendStream,
         },
         1024,
@@ -907,19 +915,20 @@ const StreamCloseEvent = struct {
     reason: []u8,
 };
 
-fn testSendControl(context: *anyopaque, message: protocol.ControlMessage) void {
+fn testOnProcessExit(context: *anyopaque, process_id: u64, exit_status: u32) void {
     const sink: *TestSink = @ptrCast(@alignCast(context));
-    switch (message) {
-        .process_exited => |payload| sink.process_exits.append(sink.allocator, .{
-            .process_id = payload.process_id,
-            .exit_status = payload.exit_status,
-        }) catch unreachable,
-        .stream_closed => |payload| sink.stream_closes.append(sink.allocator, .{
-            .stream_id = payload.stream_id,
-            .reason = sink.allocator.dupe(u8, payload.reason) catch unreachable,
-        }) catch unreachable,
-        else => {},
-    }
+    sink.process_exits.append(sink.allocator, .{
+        .process_id = process_id,
+        .exit_status = exit_status,
+    }) catch unreachable;
+}
+
+fn testOnStreamClose(context: *anyopaque, stream_id: transport.StreamId, reason: []const u8) void {
+    const sink: *TestSink = @ptrCast(@alignCast(context));
+    sink.stream_closes.append(sink.allocator, .{
+        .stream_id = stream_id,
+        .reason = sink.allocator.dupe(u8, reason) catch unreachable,
+    }) catch unreachable;
 }
 
 fn testSendStream(context: *anyopaque, stream_id: transport.StreamId, payload: []const u8) void {

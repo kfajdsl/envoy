@@ -1,7 +1,5 @@
 const std = @import("std");
-const host_api = @import("host_api.zig");
 const lua_runtime = @import("lua_runtime.zig");
-const protocol = @import("protocol.zig");
 const process = @import("process.zig");
 const transport = @import("transport.zig");
 const xev = @import("xev");
@@ -25,8 +23,7 @@ pub const Daemon = struct {
     listener_stream: xev.Stream,
     listener_completion: xev.Completion = undefined,
     processes: process.Manager,
-    host: host_api.Context,
-    lua_runtime: lua_runtime.Runtime,
+    lua: lua_runtime.Runtime,
     client: ?*ClientConnection = null,
     next_client_id: u64 = 1,
 
@@ -54,8 +51,7 @@ pub const Daemon = struct {
             .listener_fd = listener_fd,
             .listener_stream = xev.Stream.initFd(listener_fd),
             .processes = undefined,
-            .host = undefined,
-            .lua_runtime = undefined,
+            .lua = undefined,
         };
 
         daemon.processes = process.Manager.init(
@@ -63,23 +59,26 @@ pub const Daemon = struct {
             &daemon.loop,
             .{
                 .context = daemon,
-                .sendControl = onProcessControl,
+                .onProcessExit = onProcessExit,
+                .onStreamClose = onStreamClose,
                 .sendStream = onProcessStream,
             },
             options.replay_capacity,
         );
         errdefer daemon.processes.deinit();
 
-        daemon.host = .{
-            .allocator = allocator,
-            .loop = &daemon.loop,
-            .processes = &daemon.processes,
-            .sink = daemon.processes.sink,
-        };
-
-        daemon.lua_runtime = try lua_runtime.Runtime.init(allocator, &daemon.host);
-        try daemon.lua_runtime.bindHostApi();
-        errdefer daemon.lua_runtime.deinit();
+        daemon.lua = try lua_runtime.Runtime.init(
+            &daemon.allocator,
+            &daemon.loop,
+            &daemon.processes,
+            .{
+                .context = daemon,
+                .sendFrame = onLuaSendFrame,
+                .requestShutdown = onLuaShutdown,
+            },
+        );
+        errdefer daemon.lua.deinit();
+        try daemon.lua.bind();
 
         return daemon;
     }
@@ -89,7 +88,7 @@ pub const Daemon = struct {
             client.forceDestroy();
         }
 
-        self.lua_runtime.deinit();
+        self.lua.deinit();
         self.processes.deinit();
         self.listener_stream.deinit();
         std.posix.close(self.listener_fd);
@@ -119,6 +118,8 @@ pub const Daemon = struct {
         self.next_client_id += 1;
         self.client = client;
 
+        self.lua.dispatchConnect();
+
         client.stream.read(
             &self.loop,
             &client.read_completion,
@@ -129,24 +130,37 @@ pub const Daemon = struct {
         );
     }
 
-    fn onProcessControl(context: *anyopaque, message: protocol.ControlMessage) void {
+    fn onProcessExit(context: *anyopaque, process_id: u64, exit_status: u32) void {
         const self: *Daemon = @ptrCast(@alignCast(context));
-        const client = self.client orelse return;
-        if (!client.handshake_complete or client.close_requested) {
-            return;
-        }
+        self.lua.dispatchProcessExit(process_id, exit_status);
+    }
 
-        client.sendControl(message, .none);
+    fn onStreamClose(context: *anyopaque, stream_id: transport.StreamId, reason: []const u8) void {
+        const self: *Daemon = @ptrCast(@alignCast(context));
+        self.lua.dispatchStreamClose(stream_id, reason);
     }
 
     fn onProcessStream(context: *anyopaque, stream_id: transport.StreamId, payload: []const u8) void {
         const self: *Daemon = @ptrCast(@alignCast(context));
         const client = self.client orelse return;
-        if (!client.handshake_complete or client.close_requested) {
-            return;
-        }
-
+        if (client.close_requested) return;
         client.sendFrame(stream_id, payload, .none);
+    }
+
+    fn onLuaSendFrame(context: *anyopaque, stream_id: transport.StreamId, payload: []const u8) void {
+        const self: *Daemon = @ptrCast(@alignCast(context));
+        const client = self.client orelse return;
+        if (client.close_requested) return;
+        client.sendFrame(stream_id, payload, .none);
+    }
+
+    fn onLuaShutdown(context: *anyopaque) void {
+        const self: *Daemon = @ptrCast(@alignCast(context));
+        if (self.client) |client| {
+            client.requestClose(true);
+        } else {
+            self.loop.stop();
+        }
     }
 
     fn onListenerReady(
@@ -215,20 +229,14 @@ pub const Daemon = struct {
             .array => |array| array[0..bytes_read],
         };
 
-        client.decoder.feed(chunk) catch |err| {
-            client.sendControl(.{ .failure = .{
-                .request_id = null,
-                .message = @errorName(err),
-            } }, .close_connection);
+        client.decoder.feed(chunk) catch {
+            client.requestClose(false);
             return .disarm;
         };
 
         while (true) {
-            var frame = client.decoder.next() catch |err| {
-                client.sendControl(.{ .failure = .{
-                    .request_id = null,
-                    .message = @errorName(err),
-                } }, .close_connection);
+            var frame = client.decoder.next() catch {
+                client.requestClose(false);
                 return .disarm;
             };
 
@@ -248,7 +256,6 @@ pub const Daemon = struct {
 const WriteAction = enum {
     none,
     close_connection,
-    stop_daemon,
 };
 
 const PendingWrite = struct {
@@ -271,7 +278,6 @@ const ClientConnection = struct {
     finalize_timer_initialized: bool = false,
     finalize_timer: xev.Timer = undefined,
     read_buffer: [8192]u8 = undefined,
-    handshake_complete: bool = false,
     close_requested: bool = false,
     finalize_scheduled: bool = false,
     stop_daemon_after_close: bool = false,
@@ -279,191 +285,13 @@ const ClientConnection = struct {
 
     fn handleFrame(self: *ClientConnection, stream_id: transport.StreamId, payload: []const u8) void {
         if (stream_id == transport.control_stream_id) {
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-
-            const message = protocol.decode(arena.allocator(), payload) catch |err| {
-                self.sendControl(.{ .failure = .{
-                    .request_id = null,
-                    .message = @errorName(err),
-                } }, .close_connection);
-                return;
-            };
-            self.handleControlMessage(message, arena.allocator());
-            return;
-        }
-
-        if (!self.handshake_complete) {
-            self.sendControl(.{ .failure = .{
-                .request_id = null,
-                .message = "hello must be sent first",
-            } }, .close_connection);
+            self.daemon.lua.dispatchControl(payload);
             return;
         }
 
         self.daemon.processes.handleInboundStreamData(stream_id, payload) catch |err| {
-            self.sendControl(.{ .failure = .{
-                .request_id = null,
-                .message = @errorName(err),
-            } }, .none);
+            std.log.warn("inbound stream {d} data error: {s}", .{ stream_id, @errorName(err) });
         };
-    }
-
-    fn handleControlMessage(self: *ClientConnection, message: protocol.ControlMessage, arena_allocator: std.mem.Allocator) void {
-        _ = arena_allocator;
-
-        if (!self.handshake_complete and std.meta.activeTag(message) != .hello) {
-            self.sendControl(.{ .failure = .{
-                .request_id = null,
-                .message = "hello must be sent first",
-            } }, .close_connection);
-            return;
-        }
-
-        switch (message) {
-            .hello => |payload| {
-                if (self.handshake_complete) {
-                    self.sendControl(.{ .failure = .{
-                        .request_id = null,
-                        .message = "hello already completed",
-                    } }, .none);
-                    return;
-                }
-
-                _ = payload;
-                self.handshake_complete = true;
-                self.sendControl(.{ .hello_ok = .{
-                    .server_name = protocol.server_name,
-                    .protocol_version = protocol.protocol_version,
-                } }, .none);
-            },
-            .ping => |payload| self.sendControl(.{ .pong = .{ .request_id = payload.request_id } }, .none),
-            .shutdown => |payload| self.sendControl(.{ .ok = .{
-                .request_id = payload.request_id,
-                .message = "shutting down",
-            } }, .stop_daemon),
-            .load_chunk => |payload| {
-                self.daemon.lua_runtime.loadChunk(payload.name, payload.source) catch {
-                    const message_text = self.daemon.lua_runtime.lastErrorMessage();
-                    self.sendControl(.{ .failure = .{
-                        .request_id = payload.request_id,
-                        .message = message_text,
-                    } }, .none);
-                    self.daemon.lua_runtime.clearStack();
-                    return;
-                };
-                self.sendControl(.{ .ok = .{
-                    .request_id = payload.request_id,
-                    .message = "chunk loaded",
-                } }, .none);
-            },
-            .lua_call => |payload| {
-                self.daemon.lua_runtime.invokeFunction(self.id, payload.request_id, payload.function_name, payload.args) catch |err| {
-                    self.sendControl(.{ .failure = .{
-                        .request_id = payload.request_id,
-                        .message = @errorName(err),
-                    } }, .none);
-                };
-            },
-            .list_processes => |payload| {
-                var arena = std.heap.ArenaAllocator.init(self.allocator);
-                defer arena.deinit();
-
-                const summaries = self.daemon.host.collectSummaries(arena.allocator()) catch |err| {
-                    self.sendControl(.{ .failure = .{
-                        .request_id = payload.request_id,
-                        .message = @errorName(err),
-                    } }, .none);
-                    return;
-                };
-                self.sendControl(.{ .processes = .{
-                    .request_id = payload.request_id,
-                    .processes = summaries,
-                } }, .none);
-            },
-            .create_process => |payload| {
-                const process_id = self.daemon.processes.createProcess(.{
-                    .argv = payload.argv,
-                    .cwd = payload.cwd,
-                    .io_mode = if (payload.pty) .pty else .pipe,
-                }) catch |err| {
-                    self.sendControl(.{ .failure = .{
-                        .request_id = payload.request_id,
-                        .message = @errorName(err),
-                    } }, .none);
-                    return;
-                };
-                self.sendControl(.{ .process_created = .{
-                    .request_id = payload.request_id,
-                    .process_id = process_id,
-                } }, .none);
-            },
-            .resize_process => |payload| {
-                self.daemon.processes.resizeProcess(payload.process_id, payload.rows, payload.cols) catch |err| {
-                    self.sendControl(.{ .failure = .{
-                        .request_id = payload.request_id,
-                        .message = @errorName(err),
-                    } }, .none);
-                    return;
-                };
-                self.sendControl(.{ .ok = .{
-                    .request_id = payload.request_id,
-                    .message = "process resized",
-                } }, .none);
-            },
-            .open_stream => |payload| {
-                self.daemon.processes.attachStream(payload.process_id, payload.stream_id) catch |err| {
-                    self.sendControl(.{ .failure = .{
-                        .request_id = payload.request_id,
-                        .message = @errorName(err),
-                    } }, .none);
-                    return;
-                };
-                self.sendControl(.{ .stream_opened = .{
-                    .request_id = payload.request_id,
-                    .stream_id = payload.stream_id,
-                    .kind = payload.kind,
-                    .process_id = payload.process_id,
-                } }, .none);
-                self.daemon.processes.replayStream(payload.process_id, payload.stream_id, payload.replay_bytes) catch {};
-            },
-            .close_stream => |payload| {
-                self.daemon.processes.closeStreamBinding(payload.stream_id);
-                self.sendControl(.{ .ok = .{
-                    .request_id = payload.request_id,
-                    .message = "stream closed",
-                } }, .none);
-            },
-            .hello_ok,
-            .pong,
-            .ok,
-            .failure,
-            .lua_result,
-            .processes,
-            .process_created,
-            .stream_opened,
-            .stream_closed,
-            .process_exited,
-            => self.sendControl(.{ .failure = .{
-                .request_id = null,
-                .message = "unexpected control message for daemon",
-            } }, .none),
-        }
-    }
-
-    fn sendControl(self: *ClientConnection, message: protocol.ControlMessage, action: WriteAction) void {
-        if (self.close_requested) {
-            return;
-        }
-
-        const payload = protocol.encode(self.allocator, message) catch |err| {
-            std.log.err("failed to encode control message: {s}", .{@errorName(err)});
-            self.requestClose(false);
-            return;
-        };
-        defer self.allocator.free(payload);
-
-        self.sendFrame(transport.control_stream_id, payload, action);
     }
 
     fn sendFrame(self: *ClientConnection, stream_id: transport.StreamId, payload: []const u8, action: WriteAction) void {
@@ -514,8 +342,7 @@ const ClientConnection = struct {
         }
 
         self.close_requested = true;
-        self.daemon.processes.detachAllStreams();
-        self.daemon.lua_runtime.cancelConnectionTasks(self.id);
+        self.daemon.lua.dispatchDisconnect();
         if (self.pending_writes == 0) {
             self.scheduleFinalize();
         }
@@ -559,18 +386,15 @@ const ClientConnection = struct {
     fn onWriteComplete(
         pending_opt: ?*PendingWrite,
         _: *xev.Loop,
-        c: *xev.Completion,
-        stream: xev.Stream,
-        buffer: xev.WriteBuffer,
+        _: *xev.Completion,
+        _: xev.Stream,
+        _: xev.WriteBuffer,
         result: xev.WriteError!usize,
     ) xev.CallbackAction {
         const pending = pending_opt.?;
         const connection = pending.connection;
         const allocator = connection.allocator;
         const pending_bytes = pending.bytes;
-        _ = c;
-        _ = stream;
-        _ = buffer;
         defer {
             allocator.free(pending_bytes);
             allocator.destroy(pending);
@@ -592,10 +416,6 @@ const ClientConnection = struct {
             },
             .close_connection => {
                 connection.requestClose(false);
-                return .disarm;
-            },
-            .stop_daemon => {
-                connection.requestClose(true);
                 return .disarm;
             },
         }

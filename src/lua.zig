@@ -91,7 +91,6 @@ pub fn openSelectedLibs(l: *State) void {
     requireLib(l, c.LUA_UTF8LIBNAME, c.luaopen_utf8, true);
 
     removeGlobal(l, "dofile");
-    removeGlobal(l, "load");
     removeGlobal(l, "loadfile");
     removeGlobal(l, "package");
     removeGlobal(l, "require");
@@ -249,4 +248,56 @@ pub fn upvalueIndex(i: c_int) c_int {
 
 pub fn raiseError(l: *State, message: [*:0]const u8) c_int {
     return c.luaL_error(l, message);
+}
+
+pub fn getField(l: *State, idx: c_int, key: [*:0]const u8) Type {
+    return @enumFromInt(c.lua_getfield(l, idx, key));
+}
+
+pub fn next(l: *State, idx: c_int) bool {
+    return c.lua_next(l, idx) != 0;
+}
+
+pub fn rawLen(l: *State, idx: c_int) usize {
+    return c.lua_rawlen(l, idx);
+}
+
+pub fn isTable(l: *State, idx: c_int) bool {
+    return typeOf(l, idx) == .table;
+}
+
+pub fn isString(l: *State, idx: c_int) bool {
+    return typeOf(l, idx) == .string;
+}
+
+pub fn isFunction(l: *State, idx: c_int) bool {
+    return typeOf(l, idx) == .function;
+}
+
+pub fn isNil(l: *State, idx: c_int) bool {
+    return typeOf(l, idx) == .nil;
+}
+
+pub fn pushNumber(l: *State, value: f64) void {
+    c.lua_pushnumber(l, value);
+}
+
+pub fn toNumber(l: *State, idx: c_int) f64 {
+    return c.lua_tonumberx(l, idx, null);
+}
+
+pub fn isNumber(l: *State, idx: c_int) bool {
+    return c.lua_isnumber(l, idx) != 0;
+}
+
+pub fn pushLString(l: *State, s: [*]const u8, len: usize) void {
+    _ = c.lua_pushlstring(l, s, len);
+}
+
+pub fn absIndex(l: *State, idx: c_int) c_int {
+    return c.lua_absindex(l, idx);
+}
+
+pub fn setTable(l: *State, idx: c_int) void {
+    c.lua_settable(l, idx);
 }

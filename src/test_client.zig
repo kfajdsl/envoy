@@ -1,6 +1,6 @@
 const std = @import("std");
 const daemon = @import("daemon.zig");
-const protocol = @import("protocol.zig");
+const msgpack = @import("msgpack.zig");
 const transport = @import("transport.zig");
 
 const stdout_file = std.fs.File.stdout();
@@ -43,26 +43,48 @@ pub fn main() !void {
     var decoder = transport.Decoder.init(allocator, transport.default_max_frame_len);
     defer decoder.deinit();
 
-    try sendControl(fd, allocator, .{ .hello = .{ .client_name = "envoy-test-client" } });
+    {
+        var enc = msgpack.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeArrayLen(2);
+        try enc.writeString("hello");
+        try enc.writeString("envoy-test-client");
+        try sendControlBytes(fd, allocator, &enc);
+    }
     try printNextControl(fd, allocator, &decoder);
 
     const command = args[index];
     index += 1;
 
     if (std.mem.eql(u8, command, "ping")) {
-        try sendControl(fd, allocator, .{ .ping = .{ .request_id = 1 } });
+        var enc = msgpack.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeArrayLen(2);
+        try enc.writeString("ping");
+        try enc.writeUInt(1);
+        try sendControlBytes(fd, allocator, &enc);
         try printNextControl(fd, allocator, &decoder);
         return;
     }
 
     if (std.mem.eql(u8, command, "list-processes")) {
-        try sendControl(fd, allocator, .{ .list_processes = .{ .request_id = 1 } });
+        var enc = msgpack.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeArrayLen(2);
+        try enc.writeString("list_processes");
+        try enc.writeUInt(1);
+        try sendControlBytes(fd, allocator, &enc);
         try printNextControl(fd, allocator, &decoder);
         return;
     }
 
     if (std.mem.eql(u8, command, "shutdown")) {
-        try sendControl(fd, allocator, .{ .shutdown = .{ .request_id = 1 } });
+        var enc = msgpack.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeArrayLen(2);
+        try enc.writeString("shutdown");
+        try enc.writeUInt(1);
+        try sendControlBytes(fd, allocator, &enc);
         try printNextControl(fd, allocator, &decoder);
         return;
     }
@@ -74,11 +96,14 @@ pub fn main() !void {
         const source = try std.fs.cwd().readFileAlloc(allocator, file_path, 1024 * 1024);
         defer allocator.free(source);
 
-        try sendControl(fd, allocator, .{ .load_chunk = .{
-            .request_id = 1,
-            .name = chunk_name,
-            .source = source,
-        } });
+        var enc = msgpack.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeArrayLen(4);
+        try enc.writeString("load_chunk");
+        try enc.writeUInt(1);
+        try enc.writeString(chunk_name);
+        try enc.writeString(source);
+        try sendControlBytes(fd, allocator, &enc);
         try printNextControl(fd, allocator, &decoder);
         return;
     }
@@ -88,17 +113,17 @@ pub fn main() !void {
         const function_name = args[index];
         index += 1;
 
-        const call_args = try allocator.alloc(protocol.Scalar, args.len - index);
-        defer allocator.free(call_args);
-        for (args[index..], 0..) |arg, arg_index| {
-            call_args[arg_index] = .{ .string = arg };
+        var enc = msgpack.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeArrayLen(4);
+        try enc.writeString("lua_call");
+        try enc.writeUInt(1);
+        try enc.writeString(function_name);
+        try enc.writeArrayLen(args.len - index);
+        for (args[index..]) |arg| {
+            try enc.writeString(arg);
         }
-
-        try sendControl(fd, allocator, .{ .lua_call = .{
-            .request_id = 1,
-            .function_name = function_name,
-            .args = call_args,
-        } });
+        try sendControlBytes(fd, allocator, &enc);
         try printNextControl(fd, allocator, &decoder);
         return;
     }
@@ -116,12 +141,18 @@ pub fn main() !void {
         const cwd = try std.process.getCwdAlloc(allocator);
         defer allocator.free(cwd);
 
-        try sendControl(fd, allocator, .{ .create_process = .{
-            .request_id = 1,
-            .cwd = cwd,
-            .argv = args[index..],
-            .pty = use_pty,
-        } });
+        var enc = msgpack.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeArrayLen(5);
+        try enc.writeString("create_process");
+        try enc.writeUInt(1);
+        try enc.writeString(cwd);
+        try enc.writeArrayLen(args.len - index);
+        for (args[index..]) |arg| {
+            try enc.writeString(arg);
+        }
+        try enc.writeBool(use_pty);
+        try sendControlBytes(fd, allocator, &enc);
         try printNextControl(fd, allocator, &decoder);
         return;
     }
@@ -142,13 +173,18 @@ pub fn main() !void {
         else
             4096;
 
-        try sendControl(fd, allocator, .{ .open_stream = .{
-            .request_id = 1,
-            .stream_id = stream_id,
-            .kind = .process_io,
-            .process_id = process_id,
-            .replay_bytes = replay_bytes,
-        } });
+        {
+            var enc = msgpack.Encoder.init(allocator);
+            defer enc.deinit();
+            try enc.writeArrayLen(6);
+            try enc.writeString("open_stream");
+            try enc.writeUInt(1);
+            try enc.writeInt(stream_id);
+            try enc.writeString("process_io");
+            try enc.writeUInt(process_id);
+            try enc.writeUInt(replay_bytes);
+            try sendControlBytes(fd, allocator, &enc);
+        }
         try printNextControl(fd, allocator, &decoder);
 
         while (true) {
@@ -159,9 +195,7 @@ pub fn main() !void {
             defer frame.deinit(allocator);
 
             if (frame.stream_id == transport.control_stream_id) {
-                var arena = std.heap.ArenaAllocator.init(allocator);
-                defer arena.deinit();
-                try printMessage(try protocol.decode(arena.allocator(), frame.payload));
+                try printMsgpackMessage(frame.payload);
             } else if (frame.stream_id == stream_id) {
                 try stdout_file.writeAll(frame.payload);
             }
@@ -194,8 +228,8 @@ fn connectUnix(socket_path: []const u8) !std.posix.fd_t {
     return fd;
 }
 
-fn sendControl(fd: std.posix.fd_t, allocator: std.mem.Allocator, message: protocol.ControlMessage) !void {
-    const payload = try protocol.encode(allocator, message);
+fn sendControlBytes(fd: std.posix.fd_t, allocator: std.mem.Allocator, enc: *msgpack.Encoder) !void {
+    const payload = try enc.toOwnedSlice();
     defer allocator.free(payload);
 
     const bytes = try transport.encodeFrame(allocator, .{
@@ -229,10 +263,7 @@ fn readControl(fd: std.posix.fd_t, allocator: std.mem.Allocator, decoder: *trans
 fn printNextControl(fd: std.posix.fd_t, allocator: std.mem.Allocator, decoder: *transport.Decoder) !void {
     var frame = try readControl(fd, allocator, decoder);
     defer frame.deinit(allocator);
-
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    try printMessage(try protocol.decode(arena.allocator(), frame.payload));
+    try printMsgpackMessage(frame.payload);
 }
 
 fn readFrame(
@@ -251,43 +282,96 @@ fn readFrame(
     }
 }
 
-fn printMessage(message: protocol.ControlMessage) !void {
+fn printMsgpackMessage(payload: []const u8) !void {
     var buf: [4096]u8 = undefined;
     var w = stdout_file.writer(&buf);
     const out = &w.interface;
-    switch (message) {
-        .hello_ok => |payload| try out.print("hello_ok server={s} protocol={d}\n", .{ payload.server_name, payload.protocol_version }),
-        .pong => |payload| try out.print("pong request_id={d}\n", .{payload.request_id}),
-        .ok => |payload| try out.print("ok request_id={d} message={s}\n", .{ payload.request_id, payload.message }),
-        .failure => |payload| try out.print("error request_id={any} message={s}\n", .{ payload.request_id, payload.message }),
-        .process_created => |payload| try out.print("process_created request_id={d} process_id={d}\n", .{ payload.request_id, payload.process_id }),
-        .processes => |payload| {
-            try out.print("processes request_id={d} count={d}\n", .{ payload.request_id, payload.processes.len });
-            for (payload.processes) |summary| {
-                try out.print("  process {d} running={} attached={any} tty={s}\n", .{
-                    summary.id,
-                    summary.running,
-                    summary.attached_stream,
-                    if (summary.tty_name) |name| name else "(pipe)",
-                });
-            }
-        },
-        .lua_result => |payload| {
-            switch (payload.value) {
-                .nil => try out.print("lua_result request_id={d} value=nil\n", .{payload.request_id}),
-                .boolean => |flag| try out.print("lua_result request_id={d} value={}\n", .{ payload.request_id, flag }),
-                .integer => |number| try out.print("lua_result request_id={d} value={d}\n", .{ payload.request_id, number }),
-                .string => |text| try out.print("lua_result request_id={d} value={s}\n", .{ payload.request_id, text }),
-            }
-        },
-        .stream_opened => |payload| try out.print("stream_opened request_id={d} stream_id={d} process_id={d}\n", .{
-            payload.request_id,
-            payload.stream_id,
-            payload.process_id,
-        }),
-        .stream_closed => |payload| try out.print("stream_closed stream_id={d} reason={s}\n", .{ payload.stream_id, payload.reason }),
-        .process_exited => |payload| try out.print("process_exited process_id={d} exit_status={d}\n", .{ payload.process_id, payload.exit_status }),
-        else => try out.print("{s}\n", .{@tagName(message)}),
+
+    var dec = msgpack.Decoder.init(payload);
+    const arr_len = dec.readArrayLen() catch {
+        try out.print("(invalid message)\n", .{});
+        try out.flush();
+        return;
+    };
+    if (arr_len < 1) {
+        try out.print("(empty message)\n", .{});
+        try out.flush();
+        return;
     }
+
+    const msg_type = dec.readString() catch {
+        try out.print("(invalid message type)\n", .{});
+        try out.flush();
+        return;
+    };
+
+    if (std.mem.eql(u8, msg_type, "hello_ok")) {
+        const server_name = dec.readString() catch "?";
+        const proto_ver = dec.readUInt() catch 0;
+        try out.print("hello_ok server={s} protocol={d}\n", .{ server_name, proto_ver });
+    } else if (std.mem.eql(u8, msg_type, "pong")) {
+        const rid = dec.readUInt() catch 0;
+        try out.print("pong request_id={d}\n", .{rid});
+    } else if (std.mem.eql(u8, msg_type, "ok")) {
+        const rid = dec.readUInt() catch 0;
+        const message = dec.readString() catch "?";
+        try out.print("ok request_id={d} message={s}\n", .{ rid, message });
+    } else if (std.mem.eql(u8, msg_type, "error")) {
+        const rid_marker = dec.peekByte() catch 0;
+        var rid_str: [32]u8 = undefined;
+        const rid_display = if (rid_marker == 0xc0) blk: {
+            dec.readNil() catch {};
+            break :blk "null";
+        } else blk: {
+            const rid = dec.readUInt() catch 0;
+            break :blk std.fmt.bufPrint(&rid_str, "{d}", .{rid}) catch "?";
+        };
+        const message = dec.readString() catch "?";
+        try out.print("error request_id={s} message={s}\n", .{ rid_display, message });
+    } else if (std.mem.eql(u8, msg_type, "process_created")) {
+        const rid = dec.readUInt() catch 0;
+        const pid = dec.readUInt() catch 0;
+        try out.print("process_created request_id={d} process_id={d}\n", .{ rid, pid });
+    } else if (std.mem.eql(u8, msg_type, "lua_result")) {
+        const rid = dec.readUInt() catch 0;
+        const value_marker = dec.peekByte() catch 0;
+        if (value_marker == 0xc0) {
+            dec.readNil() catch {};
+            try out.print("lua_result request_id={d} value=nil\n", .{rid});
+        } else if (value_marker == 0xc2 or value_marker == 0xc3) {
+            const flag = dec.readBool() catch false;
+            try out.print("lua_result request_id={d} value={}\n", .{ rid, flag });
+        } else if ((value_marker & 0xe0) == 0xa0 or value_marker == 0xd9 or value_marker == 0xda or value_marker == 0xdb) {
+            const text = dec.readString() catch "?";
+            try out.print("lua_result request_id={d} value={s}\n", .{ rid, text });
+        } else {
+            const number = dec.readInt() catch 0;
+            try out.print("lua_result request_id={d} value={d}\n", .{ rid, number });
+        }
+    } else if (std.mem.eql(u8, msg_type, "processes")) {
+        const rid = dec.readUInt() catch 0;
+        const count = dec.readArrayLen() catch 0;
+        try out.print("processes request_id={d} count={d}\n", .{ rid, count });
+        for (0..count) |_| {
+            dec.skip() catch break;
+        }
+    } else if (std.mem.eql(u8, msg_type, "stream_opened")) {
+        const rid = dec.readUInt() catch 0;
+        const sid = dec.readInt() catch 0;
+        _ = dec.readString() catch "?";
+        const pid = dec.readUInt() catch 0;
+        try out.print("stream_opened request_id={d} stream_id={d} process_id={d}\n", .{ rid, sid, pid });
+    } else if (std.mem.eql(u8, msg_type, "stream_closed")) {
+        const sid = dec.readInt() catch 0;
+        const reason = dec.readString() catch "?";
+        try out.print("stream_closed stream_id={d} reason={s}\n", .{ sid, reason });
+    } else if (std.mem.eql(u8, msg_type, "process_exited")) {
+        const pid = dec.readUInt() catch 0;
+        const exit_status = dec.readUInt() catch 0;
+        try out.print("process_exited process_id={d} exit_status={d}\n", .{ pid, exit_status });
+    } else {
+        try out.print("{s}\n", .{msg_type});
+    }
+
     try out.flush();
 }
