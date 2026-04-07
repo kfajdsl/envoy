@@ -80,11 +80,11 @@
 
 (ert-deftest envoy-dispatch-stream-opened ()
   (envoy-test--with-conn (conn)
-    (let* (           (pid (futur-blocking-wait-to-get-result
+    (let* ((pid (futur-blocking-wait-to-get-result
                  (envoy-request conn "create_process" "/tmp" '("sleep" "2") nil)))
-           (f (envoy-request conn "open_stream" 5 "stdout" pid 0)))
+           (f (envoy-request conn "open_stream" 5 pid 0)))
       (should (equal (futur-blocking-wait-to-get-result f)
-                     `(5 "stdout" ,pid))))))
+                     `(5 ,pid))))))
 
 (ert-deftest envoy-dispatch-process-exited ()
   "Daemon pushes process-exited when the child exits."
@@ -107,8 +107,11 @@
       (let* ((pid (futur-blocking-wait-to-get-result
                    (envoy-request conn "create_process" "/tmp" '("sleep" "3") nil)))
              (_ (futur-blocking-wait-to-get-result
-                 (envoy-request conn "open_stream" 11 "stdout" pid 0))))
-        (puthash 11 #'ignore (envoy-connection-stream-handlers conn))
+                 (envoy-request conn "open_stream" 11 pid 0))))
+        (envoy-set-stream-handler conn 11 #'ignore)
+        (should (equal (futur-blocking-wait-to-get-result
+                        (envoy-ack-stream conn 11))
+                       "stream acked"))
         (cl-loop repeat 400
                  until (cl-find-if (lambda (e) (eq (car e) 'stream-closed)) events)
                  do (sleep-for 0 20))
@@ -116,6 +119,25 @@
           (should sc)
           (should (equal (cadr sc) 11)))
         (should-not (gethash 11 (envoy-connection-stream-handlers conn)))))))
+
+(ert-deftest envoy-stream-eof-on-process-exit ()
+  "Bound process streams deliver an empty payload as EOF after ACK."
+  (let (chunks)
+    (envoy-test--with-conn (conn)
+      (let* ((pid (futur-blocking-wait-to-get-result
+                   (envoy-request conn "create_process" "/tmp" '("sh" "-c" "printf done") nil)))
+             (_ (futur-blocking-wait-to-get-result
+                 (envoy-request conn "open_stream" 17 pid 1024))))
+        (envoy-set-stream-handler
+         conn 17
+         (lambda (_sid payload)
+           (push payload chunks)))
+        (futur-blocking-wait-to-get-result (envoy-ack-stream conn 17))
+        (cl-loop repeat 200
+                 until (member "" chunks)
+                 do (sleep-for 0 20))
+        (setq chunks (nreverse chunks))
+        (should (equal chunks '("done" "")))))))
 
 ;;;; Cleanup
 
@@ -141,8 +163,8 @@
   "Two UDS backends on different sockets are independent."
   (envoy-test--maybe-skip-unless-binary)
   (let* ((envoy-binaries-directory (envoy-test--zig-bin-dir))
-         (dir-a (make-temp-file "envoy-erta-" t))
-         (dir-b (make-temp-file "envoy-ertb-" t))
+         (dir-a (envoy-test--make-socket-dir "envoy-erta-"))
+         (dir-b (envoy-test--make-socket-dir "envoy-ertb-"))
          (sock-a (expand-file-name "daemon.sock" dir-a))
          (sock-b (expand-file-name "daemon.sock" dir-b))
          ca cb)

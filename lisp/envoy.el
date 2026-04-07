@@ -18,7 +18,8 @@
 ;;   envoy-send                      push raw bytes on a logical stream
 ;;   envoy-set-stream-handler        attach a handler for incoming stream data
 ;;   envoy-remove-stream-handler     detach it
-;;   envoy-alloc-stream-id           allocate a nonzero stream id
+;;   envoy-alloc-stream-id           allocate a positive client stream id
+;;   envoy-ack-stream                acknowledge a stream before payload flow
 ;;
 ;; All public functions take an explicit connection as their first
 ;; argument (where applicable).  This library owns no global or
@@ -190,8 +191,12 @@ request id."
            (envoy-connection-handle conn) stream-id data))
 
 (defun envoy-alloc-stream-id (conn)
-  "Allocate and return a fresh nonzero stream id on CONN."
+  "Allocate and return a fresh positive client stream id on CONN."
   (cl-incf (envoy-connection-next-stream-id conn)))
+
+(defun envoy-ack-stream (conn stream-id)
+  "Acknowledge STREAM-ID on CONN and return a futur for the ACK response."
+  (envoy-request conn "ack_stream" stream-id))
 
 (defun envoy-set-stream-handler (conn stream-id handler)
   "Register HANDLER for incoming data on STREAM-ID of CONN.
@@ -275,8 +280,8 @@ HANDLER is called as (HANDLER STREAM-ID DATA) with a unibyte payload."
     (`("processes" ,rid ,val)      (envoy--deliver conn rid val))
     (`("process_created" ,rid ,id) (envoy--deliver conn rid id))
 
-    (`("stream_opened" ,rid ,sid ,kind ,pid)
-     (envoy--deliver conn rid (list sid kind pid)))
+    (`("stream_opened" ,rid ,sid ,pid)
+     (envoy--deliver conn rid (list sid pid)))
 
     (`("error" ,rid ,message)
      (if rid

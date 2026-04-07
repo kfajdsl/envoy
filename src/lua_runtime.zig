@@ -1,4 +1,5 @@
 const std = @import("std");
+const file_io = @import("file_io.zig");
 const lua = @import("lua.zig");
 const lua_msgpack = @import("lua_msgpack.zig");
 const msgpack = @import("msgpack.zig");
@@ -17,6 +18,7 @@ pub const Runtime = struct {
     allocator: std.mem.Allocator,
     state: *lua.State,
     processes: *process.Manager,
+    files: file_io.Manager,
     loop: *xev.Loop,
     callbacks: Callbacks,
     timers: std.AutoHashMap(u64, *TimerEntry),
@@ -34,6 +36,7 @@ pub const Runtime = struct {
             .allocator = allocator,
             .state = undefined,
             .processes = processes,
+            .files = undefined,
             .loop = loop,
             .callbacks = callbacks,
             .timers = std.AutoHashMap(u64, *TimerEntry).init(allocator),
@@ -41,6 +44,18 @@ pub const Runtime = struct {
 
         runtime.state = try lua.newState(allocator_ptr, 0);
         errdefer lua.close(runtime.state);
+
+        runtime.files = file_io.Manager.init(
+            allocator,
+            loop,
+            .{
+                .context = @ptrCast(runtime.state),
+                .onRead = onFileRead,
+                .onWrite = onFileWrite,
+                .onClose = onFileClose,
+                .onError = onFileError,
+            },
+        );
 
         lua.openSelectedLibs(runtime.state);
         return runtime;
@@ -59,6 +74,7 @@ pub const Runtime = struct {
             self.allocator.destroy(timer_entry);
         }
         self.timers.deinit();
+        self.files.deinit();
         lua.close(self.state);
     }
 
@@ -155,7 +171,7 @@ pub const Runtime = struct {
 
     fn installEnvoyTable(self: *Runtime) (lua.LuaError || std.mem.Allocator.Error)!void {
         const state = self.state;
-        lua.createTable(state, 0, 12);
+        lua.createTable(state, 0, 17);
 
         pushHostFunction(state, self, luaLog);
         lua.setField(state, -2, "log");
@@ -189,6 +205,21 @@ pub const Runtime = struct {
 
         pushHostFunction(state, self, luaTimer);
         lua.setField(state, -2, "timer");
+
+        pushHostFunction(state, self, luaAckStream);
+        lua.setField(state, -2, "_ack_stream");
+
+        pushHostFunction(state, self, luaFileOpen);
+        lua.setField(state, -2, "_file_open");
+
+        pushHostFunction(state, self, luaFilePRead);
+        lua.setField(state, -2, "_file_pread");
+
+        pushHostFunction(state, self, luaFilePWrite);
+        lua.setField(state, -2, "_file_pwrite");
+
+        pushHostFunction(state, self, luaFileClose);
+        lua.setField(state, -2, "_file_close");
 
         lua.setGlobal(state, "envoy");
     }
@@ -343,13 +374,11 @@ fn luaBind(state: ?*lua.State) callconv(.c) c_int {
     const stream_id: transport.StreamId = @intCast(lua.toInteger(s, 2));
     const replay_bytes: u32 = if (lua.isNumber(s, 3)) @intCast(lua.toInteger(s, 3)) else 0;
 
-    runtime.processes.attachStream(pid, stream_id) catch |err| {
+    runtime.processes.attachStream(pid, stream_id, replay_bytes) catch |err| {
         var buf: [128]u8 = undefined;
         const msg = std.fmt.bufPrintZ(&buf, "envoy.bind failed: {s}", .{@errorName(err)}) catch "envoy.bind failed";
         return lua.raiseError(s, msg);
     };
-
-    runtime.processes.replayStream(pid, stream_id, replay_bytes) catch {};
     return 0;
 }
 
@@ -365,6 +394,18 @@ fn luaUnbindAll(state: ?*lua.State) callconv(.c) c_int {
     const s = state.?;
     const runtime = runtimeFromUpvalue(s);
     runtime.processes.detachAllStreams();
+    return 0;
+}
+
+fn luaAckStream(state: ?*lua.State) callconv(.c) c_int {
+    const s = state.?;
+    const runtime = runtimeFromUpvalue(s);
+    const stream_id: transport.StreamId = @intCast(lua.toInteger(s, 1));
+    runtime.processes.ackStream(stream_id) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrintZ(&buf, "envoy._ack_stream failed: {s}", .{@errorName(err)}) catch "envoy._ack_stream failed";
+        return lua.raiseError(s, msg);
+    };
     return 0;
 }
 
@@ -471,6 +512,91 @@ fn luaTimer(state: ?*lua.State) callconv(.c) c_int {
     return 1;
 }
 
+fn luaFileOpen(state: ?*lua.State) callconv(.c) c_int {
+    const s = state.?;
+    const runtime = runtimeFromUpvalue(s);
+
+    const path = lua.toString(s, 1) orelse return lua.raiseError(s, "envoy._file_open: first argument must be a path string");
+    if (!lua.isTable(s, 2)) {
+        return lua.raiseError(s, "envoy._file_open: second argument must be an options table");
+    }
+
+    const options = readFileOpenOptions(s, 2);
+    const file_id = runtime.files.open(path, options) catch |err| {
+        var buf: [160]u8 = undefined;
+        const msg = std.fmt.bufPrintZ(&buf, "envoy._file_open failed: {s}", .{@errorName(err)}) catch "envoy._file_open failed";
+        return lua.raiseError(s, msg);
+    };
+
+    lua.pushInteger(s, @intCast(file_id));
+    return 1;
+}
+
+fn luaFilePRead(state: ?*lua.State) callconv(.c) c_int {
+    const s = state.?;
+    const runtime = runtimeFromUpvalue(s);
+
+    const file_id: u64 = @intCast(lua.toInteger(s, 1));
+    const op_id: u64 = @intCast(lua.toInteger(s, 2));
+    const offset: u64 = @intCast(lua.toInteger(s, 3));
+    const max_bytes: usize = @intCast(lua.toInteger(s, 4));
+
+    runtime.files.pread(file_id, op_id, max_bytes, offset) catch |err| {
+        var buf: [160]u8 = undefined;
+        const msg = std.fmt.bufPrintZ(&buf, "envoy._file_pread failed: {s}", .{@errorName(err)}) catch "envoy._file_pread failed";
+        return lua.raiseError(s, msg);
+    };
+    return 0;
+}
+
+fn luaFilePWrite(state: ?*lua.State) callconv(.c) c_int {
+    const s = state.?;
+    const runtime = runtimeFromUpvalue(s);
+
+    const file_id: u64 = @intCast(lua.toInteger(s, 1));
+    const op_id: u64 = @intCast(lua.toInteger(s, 2));
+    const offset: u64 = @intCast(lua.toInteger(s, 3));
+    const data = lua.toString(s, 4) orelse return lua.raiseError(s, "envoy._file_pwrite: fourth argument must be a string");
+
+    runtime.files.pwrite(file_id, op_id, offset, data) catch |err| {
+        var buf: [160]u8 = undefined;
+        const msg = std.fmt.bufPrintZ(&buf, "envoy._file_pwrite failed: {s}", .{@errorName(err)}) catch "envoy._file_pwrite failed";
+        return lua.raiseError(s, msg);
+    };
+    return 0;
+}
+
+fn luaFileClose(state: ?*lua.State) callconv(.c) c_int {
+    const s = state.?;
+    const runtime = runtimeFromUpvalue(s);
+
+    const file_id: u64 = @intCast(lua.toInteger(s, 1));
+    const op_id: u64 = @intCast(lua.toInteger(s, 2));
+
+    runtime.files.close(file_id, op_id) catch |err| {
+        var buf: [160]u8 = undefined;
+        const msg = std.fmt.bufPrintZ(&buf, "envoy._file_close failed: {s}", .{@errorName(err)}) catch "envoy._file_close failed";
+        return lua.raiseError(s, msg);
+    };
+    return 0;
+}
+
+fn readFileOpenOptions(state: *lua.State, index: c_int) file_io.OpenOptions {
+    const abs_idx = lua.absIndex(state, index);
+    return .{
+        .read = getBooleanField(state, abs_idx, "read"),
+        .write = getBooleanField(state, abs_idx, "write"),
+        .create = getBooleanField(state, abs_idx, "create"),
+        .truncate = getBooleanField(state, abs_idx, "truncate"),
+    };
+}
+
+fn getBooleanField(state: *lua.State, index: c_int, name: [:0]const u8) bool {
+    _ = lua.getField(state, index, name.ptr);
+    defer lua.pop(state, 1);
+    return !lua.isNil(state, -1) and lua.toBoolean(state, -1);
+}
+
 fn onTimerFire(
     entry_opt: ?*TimerEntry,
     _: *xev.Loop,
@@ -489,6 +615,64 @@ fn onTimerFire(
 
     runtime.callLuaCallback("_on_timer", .{ .timer = timer_id });
     return .disarm;
+}
+
+fn onFileRead(context: *anyopaque, op_id: u64, data: []const u8, eof: bool) void {
+    const state: *lua.State = @ptrCast(@alignCast(context));
+    if (!beginEnvoyCallback(state, "_on_file_op")) return;
+    lua.pushInteger(state, @intCast(op_id));
+    lua.pushBoolean(state, true);
+    lua.pushString(state, data);
+    lua.pushBoolean(state, eof);
+    finishEnvoyCallback(state, 4, "_on_file_op");
+}
+
+fn onFileWrite(context: *anyopaque, op_id: u64, written: usize) void {
+    const state: *lua.State = @ptrCast(@alignCast(context));
+    if (!beginEnvoyCallback(state, "_on_file_op")) return;
+    lua.pushInteger(state, @intCast(op_id));
+    lua.pushBoolean(state, true);
+    lua.pushInteger(state, @intCast(written));
+    finishEnvoyCallback(state, 3, "_on_file_op");
+}
+
+fn onFileClose(context: *anyopaque, op_id: u64) void {
+    const state: *lua.State = @ptrCast(@alignCast(context));
+    if (!beginEnvoyCallback(state, "_on_file_op")) return;
+    lua.pushInteger(state, @intCast(op_id));
+    lua.pushBoolean(state, true);
+    finishEnvoyCallback(state, 2, "_on_file_op");
+}
+
+fn onFileError(context: *anyopaque, op_id: u64, message: []const u8) void {
+    const state: *lua.State = @ptrCast(@alignCast(context));
+    if (!beginEnvoyCallback(state, "_on_file_op")) return;
+    lua.pushInteger(state, @intCast(op_id));
+    lua.pushBoolean(state, false);
+    lua.pushString(state, message);
+    finishEnvoyCallback(state, 3, "_on_file_op");
+}
+
+fn beginEnvoyCallback(state: *lua.State, field_name: [*:0]const u8) bool {
+    if (lua.getGlobal(state, "envoy") != .table) {
+        lua.pop(state, 1);
+        return false;
+    }
+
+    if (lua.getField(state, -1, field_name) != .function) {
+        lua.pop(state, 2);
+        return false;
+    }
+    return true;
+}
+
+fn finishEnvoyCallback(state: *lua.State, nargs: c_int, callback_name: [*:0]const u8) void {
+    lua.pcall(state, nargs, 0, 0) catch {
+        const err_msg = lua.toString(state, -1) orelse "unknown error in Lua callback";
+        std.log.warn("Lua callback {s} failed: {s}", .{ callback_name, err_msg });
+        lua.pop(state, 1);
+    };
+    lua.setTop(state, 0);
 }
 
 test "runtime loads bootstrap and has envoy table" {

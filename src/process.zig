@@ -132,6 +132,7 @@ pub const Manager = struct {
         self: *Manager,
         process_id: u64,
         stream_id: transport.StreamId,
+        replay_bytes: usize,
     ) (ProcessError || std.mem.Allocator.Error)!void {
         if (stream_id == transport.control_stream_id) {
             return error.StreamAlreadyBound;
@@ -142,7 +143,7 @@ pub const Manager = struct {
         }
 
         const proc = self.processes.get(process_id) orelse return error.UnknownProcess;
-        if (proc.attached_stream_id) |existing| {
+        if (proc.attachedStreamId()) |existing| {
             if (existing != stream_id) {
                 return error.StreamAlreadyAttached;
             }
@@ -150,24 +151,18 @@ pub const Manager = struct {
         }
 
         try self.stream_bindings.put(stream_id, proc);
-        proc.attached_stream_id = stream_id;
+        proc.attached_stream = try BoundStream.init(
+            self.allocator,
+            stream_id,
+            &proc.replay,
+            replay_bytes,
+            proc.exit_status != null,
+        );
     }
 
-    pub fn replayStream(
-        self: *Manager,
-        process_id: u64,
-        stream_id: transport.StreamId,
-        replay_bytes: usize,
-    ) std.mem.Allocator.Error!void {
-        if (replay_bytes == 0) return;
-        const proc = self.processes.get(process_id) orelse return;
-
-        const replay = try proc.replay.copyTail(self.allocator, replay_bytes);
-        defer self.allocator.free(replay);
-
-        if (replay.len > 0) {
-            self.sink.sendStream(self.sink.context, stream_id, replay);
-        }
+    pub fn ackStream(self: *Manager, stream_id: transport.StreamId) (ProcessError || std.mem.Allocator.Error)!void {
+        const proc = self.stream_bindings.get(stream_id) orelse return error.UnknownStream;
+        try proc.ackStream();
     }
 
     pub fn closeStreamBinding(self: *Manager, stream_id: transport.StreamId) void {
@@ -177,7 +172,7 @@ pub const Manager = struct {
     pub fn detachAllStreams(self: *Manager) void {
         var iterator = self.stream_bindings.iterator();
         while (iterator.next()) |entry| {
-            entry.value_ptr.*.attached_stream_id = null;
+            entry.value_ptr.*.detachStream();
         }
         self.stream_bindings.clearRetainingCapacity();
     }
@@ -188,6 +183,10 @@ pub const Manager = struct {
         payload: []const u8,
     ) (ProcessError || std.mem.Allocator.Error)!void {
         const proc = self.stream_bindings.get(stream_id) orelse return error.UnknownStream;
+        if (payload.len == 0) {
+            proc.requestInputClose();
+            return;
+        }
         if (proc.exit_status != null) {
             return error.ProcessExited;
         }
@@ -207,7 +206,7 @@ pub const Manager = struct {
 
             summaries[index] = .{
                 .id = proc.id,
-                .attached_stream = proc.attached_stream_id,
+                .attached_stream = proc.attachedStreamId(),
                 .running = proc.exit_status == null,
                 .exit_status = proc.exit_status,
                 .has_pty = proc.io_mode == .pty,
@@ -222,7 +221,7 @@ pub const Manager = struct {
     fn detachStream(self: *Manager, stream_id: transport.StreamId, reason: ?[]const u8) void {
         const proc = self.stream_bindings.get(stream_id) orelse return;
         _ = self.stream_bindings.remove(stream_id);
-        proc.attached_stream_id = null;
+        proc.detachStream();
         if (reason) |message| {
             self.sink.onStreamClose(self.sink.context, stream_id, message);
         }
@@ -239,7 +238,7 @@ const Process = struct {
     tty_name: ?[]u8,
     started_at_ns: i128,
     resize_history: std.ArrayList(Winsize),
-    attached_stream_id: ?transport.StreamId = null,
+    attached_stream: ?BoundStream = null,
     exit_status: ?u32 = null,
     read_fd: std.posix.fd_t,
     write_fd: std.posix.fd_t,
@@ -249,6 +248,9 @@ const Process = struct {
     xev_process: xev.Process,
     replay: ReplayBuffer,
     write_queue: xev.WriteQueue = .{},
+    pending_input_writes: usize = 0,
+    input_close_requested: bool = false,
+    input_closed: bool = false,
     read_completion: xev.Completion = undefined,
     process_completion: xev.Completion = undefined,
     read_buffer: [4096]u8 = undefined,
@@ -310,7 +312,7 @@ const Process = struct {
     }
 
     fn deinit(self: *Process) void {
-        if (self.attached_stream_id) |stream_id| {
+        if (self.attachedStreamId()) |stream_id| {
             self.manager.detachStream(stream_id, null);
         }
 
@@ -321,7 +323,7 @@ const Process = struct {
         self.xev_process.deinit();
         self.read_stream.deinit();
         std.posix.close(self.read_fd);
-        if (self.write_fd != self.read_fd) {
+        if (self.write_fd != self.read_fd and !self.input_closed) {
             self.write_stream.deinit();
             std.posix.close(self.write_fd);
         }
@@ -375,6 +377,7 @@ const Process = struct {
     }
 
     fn queueInput(self: *Process, payload: []const u8) std.mem.Allocator.Error!void {
+        if (self.input_closed) return;
         const pending = try self.allocator.create(PendingWrite);
         errdefer self.allocator.destroy(pending);
 
@@ -386,6 +389,7 @@ const Process = struct {
             .bytes = bytes,
         };
 
+        self.pending_input_writes += 1;
         self.write_stream.queueWrite(
             self.manager.loop,
             &self.write_queue,
@@ -395,6 +399,51 @@ const Process = struct {
             pending,
             onWrite,
         );
+    }
+
+    fn attachedStreamId(self: *const Process) ?transport.StreamId {
+        if (self.attached_stream) |stream| {
+            return stream.id;
+        }
+        return null;
+    }
+
+    fn ackStream(self: *Process) std.mem.Allocator.Error!void {
+        var stream = &(self.attached_stream orelse return);
+        if (stream.acked) return;
+
+        stream.acked = true;
+        try stream.flush(self.manager);
+
+        if (stream.pending_eof) {
+            self.manager.sink.sendStream(self.manager.sink.context, stream.id, "");
+            self.manager.detachStream(stream.id, "process exited");
+        }
+    }
+
+    fn detachStream(self: *Process) void {
+        if (self.attached_stream) |*stream| {
+            stream.deinit(self.allocator);
+        }
+        self.attached_stream = null;
+    }
+
+    fn requestInputClose(self: *Process) void {
+        if (self.input_closed or self.io_mode == .pty) return;
+        self.input_close_requested = true;
+        if (self.pending_input_writes == 0) {
+            self.closeInputNow();
+        }
+    }
+
+    fn closeInputNow(self: *Process) void {
+        if (self.input_closed or self.io_mode == .pty) return;
+        self.input_closed = true;
+        self.input_close_requested = false;
+        self.write_stream.deinit();
+        if (self.write_fd != self.read_fd) {
+            std.posix.close(self.write_fd);
+        }
     }
 
     fn onRead(
@@ -427,8 +476,14 @@ const Process = struct {
             std.log.warn("failed to append replay data for process {}: {s}", .{ proc.id, @errorName(err) });
         };
 
-        if (proc.attached_stream_id) |stream_id| {
-            proc.manager.sink.sendStream(proc.manager.sink.context, stream_id, chunk);
+        if (proc.attached_stream) |*stream| {
+            if (stream.acked) {
+                proc.manager.sink.sendStream(proc.manager.sink.context, stream.id, chunk);
+            } else {
+                stream.appendPending(proc.allocator, chunk) catch |err| {
+                    std.log.warn("failed to buffer pre-ack stream data for process {}: {s}", .{ proc.id, @errorName(err) });
+                };
+            }
         }
 
         return .rearm;
@@ -449,8 +504,13 @@ const Process = struct {
         proc.exit_status = exit_status;
         proc.manager.sink.onProcessExit(proc.manager.sink.context, proc.id, exit_status);
 
-        if (proc.attached_stream_id) |stream_id| {
-            proc.manager.detachStream(stream_id, "process exited");
+        if (proc.attached_stream) |*stream| {
+            if (stream.acked) {
+                proc.manager.sink.sendStream(proc.manager.sink.context, stream.id, "");
+                proc.manager.detachStream(stream.id, "process exited");
+            } else {
+                stream.pending_eof = true;
+            }
         }
 
         return .disarm;
@@ -470,12 +530,68 @@ const Process = struct {
             pending.proc.allocator.destroy(pending);
         }
 
+        pending.proc.pending_input_writes -= 1;
         _ = result catch |err| {
             std.log.warn("write failed for process {}: {s}", .{ pending.proc.id, @errorName(err) });
+            if (pending.proc.input_close_requested and pending.proc.pending_input_writes == 0) {
+                pending.proc.closeInputNow();
+            }
             return .disarm;
         };
 
+        if (pending.proc.input_close_requested and pending.proc.pending_input_writes == 0) {
+            pending.proc.closeInputNow();
+        }
+
         return .disarm;
+    }
+};
+
+const BoundStream = struct {
+    id: transport.StreamId,
+    acked: bool = false,
+    initial_replay: []u8,
+    pending_chunks: std.ArrayList([]u8) = .empty,
+    pending_eof: bool = false,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        stream_id: transport.StreamId,
+        replay: *ReplayBuffer,
+        replay_bytes: usize,
+        process_exited: bool,
+    ) std.mem.Allocator.Error!BoundStream {
+        return .{
+            .id = stream_id,
+            .initial_replay = try replay.copyTail(allocator, replay_bytes),
+            .pending_eof = process_exited,
+        };
+    }
+
+    fn deinit(self: *BoundStream, allocator: std.mem.Allocator) void {
+        allocator.free(self.initial_replay);
+        for (self.pending_chunks.items) |chunk| {
+            allocator.free(chunk);
+        }
+        self.pending_chunks.deinit(allocator);
+    }
+
+    fn appendPending(self: *BoundStream, allocator: std.mem.Allocator, chunk: []const u8) std.mem.Allocator.Error!void {
+        try self.pending_chunks.append(allocator, try allocator.dupe(u8, chunk));
+    }
+
+    fn flush(self: *BoundStream, manager: *Manager) std.mem.Allocator.Error!void {
+        if (self.initial_replay.len > 0) {
+            manager.sink.sendStream(manager.sink.context, self.id, self.initial_replay);
+            manager.allocator.free(self.initial_replay);
+            self.initial_replay = &.{};
+        }
+
+        for (self.pending_chunks.items) |chunk| {
+            manager.sink.sendStream(manager.sink.context, self.id, chunk);
+            manager.allocator.free(chunk);
+        }
+        self.pending_chunks.clearRetainingCapacity();
     }
 };
 
@@ -785,8 +901,8 @@ test "manager replays buffered process output on attach" {
     const process_id = try manager.createProcess(.{ .argv = &argv });
 
     try loop.run(.until_done);
-    try manager.attachStream(process_id, 17);
-    try manager.replayStream(process_id, 17, 1024);
+    try manager.attachStream(process_id, 17, 1024);
+    try manager.ackStream(17);
 
     const replay = try collectStreamPayload(std.testing.allocator, &sink, 17);
     defer std.testing.allocator.free(replay);
@@ -823,7 +939,8 @@ test "manager routes attached PTY stream input and output" {
 
     const argv = [_][]const u8{ "/bin/sh", "-lc", "stty -echo; read line; printf %s \"$line\"" };
     const process_id = try manager.createProcess(.{ .argv = &argv });
-    try manager.attachStream(process_id, 23);
+    try manager.attachStream(process_id, 23, 0);
+    try manager.ackStream(23);
     try manager.handleInboundStreamData(23, "stream-check\n");
     try loop.run(.until_done);
 
@@ -864,8 +981,8 @@ test "pipe mode captures output without PTY" {
     const process_id = try manager.createProcess(.{ .argv = &argv, .io_mode = .pipe });
 
     try loop.run(.until_done);
-    try manager.attachStream(process_id, 42);
-    try manager.replayStream(process_id, 42, 1024);
+    try manager.attachStream(process_id, 42, 1024);
+    try manager.ackStream(42);
 
     const replay = try collectStreamPayload(std.testing.allocator, &sink, 42);
     defer std.testing.allocator.free(replay);

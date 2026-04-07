@@ -22,6 +22,16 @@
 (defun envoy-test--zig-bin-dir ()
   (expand-file-name "zig-out/bin" (envoy-test--repo-root)))
 
+(defun envoy-test--socket-root ()
+  "Return the repo-local directory used for live test sockets."
+  (let ((dir (expand-file-name ".tmp/test-sockets" (envoy-test--repo-root))))
+    (make-directory dir t)
+    dir))
+
+(defun envoy-test--make-socket-dir (prefix)
+  "Create and return a repo-local temporary socket directory for PREFIX."
+  (make-temp-file (expand-file-name prefix (envoy-test--socket-root)) t))
+
 (defun envoy-test--expected-envoy-binary ()
   "Absolute path to the native `envoy-<target>' in `envoy-test--zig-bin-dir'."
   (expand-file-name
@@ -71,7 +81,7 @@ BINDINGS is (CONN) or (CONN :on-event FORM)."
     `(progn
        (envoy-test--maybe-skip-unless-binary)
        (let* ((envoy-binaries-directory (envoy-test--zig-bin-dir))
-              (sock-dir (make-temp-file "envoy-ert-" t))
+              (sock-dir (envoy-test--make-socket-dir "envoy-ert-"))
               (socket-path (expand-file-name "daemon.sock" sock-dir))
               (,conn-sym nil))
          (unwind-protect

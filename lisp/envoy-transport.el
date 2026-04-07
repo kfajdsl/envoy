@@ -1,11 +1,12 @@
-;;; envoy-transport.el --- UDS transport backend for Envoy -*- lexical-binding: t; -*-
+;;; envoy-transport.el --- UDS transport backends for Envoy -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2025 Envoy contributors
 
 ;;; Commentary:
 
-;; Unix domain socket transport backend for the Envoy daemon.  Provides
-;; the default `envoy-backend' used when `envoy-default-backend' is nil.
+;; Unix domain socket transport backends for the Envoy daemon.  Provides
+;; the default local `envoy-backend' used when `envoy-default-backend' is nil,
+;; plus an SSH-forwarded UDS backend for remote daemons.
 ;;
 ;; This file also contains the length-prefixed frame codec shared by all
 ;; byte-stream transports (UDS, stdio, SSH tunnel, etc.).  Each wire
@@ -32,6 +33,41 @@
 When nil, defaults to /tmp/envoy-<uid>/."
   :type '(choice (const :tag "Default (/tmp/envoy-<uid>/)" nil)
                  directory))
+
+(defgroup envoy-ssh nil
+  "SSH-backed UDS transport settings for Envoy."
+  :group 'envoy
+  :prefix "envoy-ssh-")
+
+(defcustom envoy-ssh-program "ssh"
+  "SSH program used by `envoy-ssh-uds-backend'."
+  :type 'string)
+
+(defcustom envoy-ssh-extra-args nil
+  "Additional arguments appended to SSH invocations."
+  :type '(repeat string))
+
+(defcustom envoy-ssh-connect-attempts 50
+  "Maximum number of connect retries for SSH-backed UDS tunnels."
+  :type 'integer)
+
+(defcustom envoy-ssh-connect-delay 0.1
+  "Delay in seconds between SSH-backed UDS connect retries."
+  :type 'number)
+
+(defcustom envoy-ssh-bootstrap-attempt 10
+  "Retry attempt at which `envoy-start' triggers remote SSH daemon bootstrap."
+  :type 'integer)
+
+(defcustom envoy-ssh-remote-binary "envoy"
+  "Remote Envoy binary used by `envoy-ssh-uds-backend' when starting a daemon."
+  :type 'string)
+
+(defcustom envoy-ssh-remote-socket-template "/tmp/envoy-%s/daemon.sock"
+  "Default remote socket template used by `envoy-ssh-uds-backend'.
+The `%s' placeholder is replaced with the SSH user name when provided,
+or `default' otherwise."
+  :type 'string)
 
 ;;;; Frame codec (reusable by any byte-stream backend)
 
@@ -105,6 +141,16 @@ are removed from RECV-BUFFER; partial trailing data is preserved."
   on-frame
   on-disconnect)
 
+(cl-defstruct (envoy-ssh-uds--handle (:constructor envoy-ssh-uds--handle--create))
+  "Internal state for an SSH-forwarded UDS transport connection."
+  ssh-process
+  ssh-buffer
+  uds-handle
+  local-socket
+  socket-dir
+  on-disconnect
+  disconnecting)
+
 ;;;; UDS socket path
 
 (defun envoy-uds-socket-path ()
@@ -113,6 +159,62 @@ are removed from RECV-BUFFER; partial trailing data is preserved."
    "daemon.sock"
    (or envoy-uds-socket-directory
        (format "/tmp/envoy-%d" (user-uid)))))
+
+(defun envoy-ssh--default-remote-socket-path (user)
+  "Return the default remote Envoy socket path for USER."
+  (format envoy-ssh-remote-socket-template (or user "default")))
+
+(defun envoy-ssh--target (host user)
+  "Return the SSH target string for HOST and USER."
+  (if user
+      (format "%s@%s" user host)
+    host))
+
+(defun envoy-ssh--command-prefix (program host user port extra-args)
+  "Return the SSH command prefix for PROGRAM and target settings."
+  (append (list program)
+          (when port (list "-p" (format "%s" port)))
+          extra-args
+          (list (envoy-ssh--target host user))))
+
+(defun envoy-ssh--tunnel-command (program host user port extra-args local-socket remote-socket)
+  "Return the SSH command list for a local UDS forward."
+  (append
+   (envoy-ssh--command-prefix program host user port extra-args)
+   (list "-N"
+         "-o" "ExitOnForwardFailure=yes"
+         "-o" "StreamLocalBindUnlink=yes"
+         "-L" (format "%s:%s" local-socket remote-socket))))
+
+(defun envoy-ssh--remote-start-command (program host user port extra-args remote-binary remote-socket)
+  "Return the SSH command list for starting a remote Envoy daemon."
+  (let* ((sock-dir (file-name-directory remote-socket))
+         (shell-command
+          (format "if [ ! -S %s ]; then mkdir -p %s && nohup %s --socket %s </dev/null >/dev/null 2>&1 & fi"
+                  (shell-quote-argument remote-socket)
+                  (shell-quote-argument sock-dir)
+                  (shell-quote-argument remote-binary)
+                  (shell-quote-argument remote-socket))))
+    (append
+     (envoy-ssh--command-prefix program host user port extra-args)
+     (list "--" "/bin/sh" "-lc" shell-command))))
+
+(defun envoy-ssh-uds--bootstrap-sentinel (proc _event)
+  "Clean up the bootstrap buffer for PROC once the helper exits."
+  (unless (process-live-p proc)
+    (let ((buf (process-buffer proc)))
+      (when (and buf (buffer-live-p buf))
+        (kill-buffer buf)))))
+
+(defun envoy-ssh-uds--start-bootstrap (ssh-program host user port ssh-args remote-binary remote-socket)
+  "Launch a short-lived SSH helper that ensures a remote Envoy daemon exists."
+  (make-process
+   :name "envoy-ssh-bootstrap"
+   :buffer (generate-new-buffer " *envoy-ssh-bootstrap*")
+   :command (envoy-ssh--remote-start-command
+             ssh-program host user port ssh-args remote-binary remote-socket)
+   :noquery t
+   :sentinel #'envoy-ssh-uds--bootstrap-sentinel))
 
 ;;;; Local UDS: binary target and path (daemon runs on this machine)
 
@@ -171,6 +273,37 @@ this host's Zig-style target triple)."
      :send #'envoy-uds--send
      :disconnect #'envoy-uds--disconnect
      :live-p #'envoy-uds--live-p)))
+
+;;;###autoload
+(cl-defun envoy-ssh-uds-backend (&key host user port remote-socket-path remote-binary
+                                      local-socket-path ssh-program ssh-args)
+  "Create an SSH-forwarded UDS backend for a remote Envoy daemon.
+HOST is required.  USER and PORT configure the SSH target.
+REMOTE-SOCKET-PATH defaults to `envoy-ssh-remote-socket-template'.
+REMOTE-BINARY defaults to `envoy-ssh-remote-binary'.  LOCAL-SOCKET-PATH
+defaults to a temporary socket under a fresh temp directory.  SSH-PROGRAM
+and SSH-ARGS override `envoy-ssh-program' and `envoy-ssh-extra-args'."
+  (unless host
+    (user-error "envoy-ssh-uds-backend requires :host"))
+  (let ((program (or ssh-program envoy-ssh-program))
+        (extra-args (or ssh-args envoy-ssh-extra-args))
+        (remote-sock (or remote-socket-path
+                         (envoy-ssh--default-remote-socket-path user)))
+        (binary (or remote-binary envoy-ssh-remote-binary))
+        (local-sock local-socket-path))
+    (envoy-backend--create
+     :name "ssh-uds"
+     :start (lambda (on-frame on-disconnect on-ready)
+              (envoy-ssh-uds--start
+               host user port remote-sock binary local-sock program extra-args
+               on-frame on-disconnect on-ready))
+     :connect (lambda (on-frame on-disconnect on-ready)
+                (envoy-ssh-uds--connect
+                 host user port remote-sock local-sock program extra-args
+                 on-frame on-disconnect on-ready))
+     :send #'envoy-ssh-uds--send
+     :disconnect #'envoy-ssh-uds--disconnect
+     :live-p #'envoy-ssh-uds--live-p)))
 
 ;;;; UDS operations
 
@@ -280,6 +413,135 @@ ON-FRAME, ON-DISCONNECT, and ON-READY are forwarded to
     (let ((handle (process-get proc 'envoy-uds-handle)))
       (when (and handle (envoy-uds--handle-on-disconnect handle))
         (funcall (envoy-uds--handle-on-disconnect handle))))))
+
+;;;; SSH-forwarded UDS backend
+
+(defun envoy-ssh-uds--connect (host user port remote-socket local-socket-path
+                                    ssh-program ssh-args on-frame on-disconnect on-ready)
+  "Connect to a remote Envoy daemon over an SSH-forwarded UDS."
+  (let* ((socket-dir (unless local-socket-path
+                       (make-temp-file "envoy-ssh-" t)))
+         (local-socket (or local-socket-path
+                           (expand-file-name "daemon.sock" socket-dir)))
+         (ssh-buffer (generate-new-buffer " *envoy-ssh*"))
+         (handle (envoy-ssh-uds--handle--create
+                  :ssh-buffer ssh-buffer
+                  :local-socket local-socket
+                  :socket-dir socket-dir
+                  :on-disconnect on-disconnect))
+         (proc (make-process
+                :name "envoy-ssh-tunnel"
+                :buffer ssh-buffer
+                :command (envoy-ssh--tunnel-command
+                          ssh-program host user port ssh-args local-socket remote-socket)
+                :noquery t
+                :sentinel #'envoy-ssh-uds--sentinel)))
+    (process-put proc 'envoy-ssh-uds-handle handle)
+    (setf (envoy-ssh-uds--handle-ssh-process handle) proc)
+    (envoy-ssh-uds--connect-retry handle on-frame on-ready 0)))
+
+(defun envoy-ssh-uds--start (host user port remote-socket remote-binary local-socket-path
+                                  ssh-program ssh-args on-frame on-disconnect on-ready)
+  "Start a remote Envoy daemon if needed, then connect over SSH-forwarded UDS."
+  (let* ((socket-dir (unless local-socket-path
+                       (make-temp-file "envoy-ssh-" t)))
+         (local-socket (or local-socket-path
+                           (expand-file-name "daemon.sock" socket-dir)))
+         (ssh-buffer (generate-new-buffer " *envoy-ssh*"))
+         (handle (envoy-ssh-uds--handle--create
+                  :ssh-buffer ssh-buffer
+                  :local-socket local-socket
+                  :socket-dir socket-dir
+                  :on-disconnect on-disconnect))
+         (proc (make-process
+                :name "envoy-ssh-tunnel"
+                :buffer ssh-buffer
+                :command (envoy-ssh--tunnel-command
+                          ssh-program host user port ssh-args local-socket remote-socket)
+                :noquery t
+                :sentinel #'envoy-ssh-uds--sentinel)))
+    (process-put proc 'envoy-ssh-uds-handle handle)
+    (setf (envoy-ssh-uds--handle-ssh-process handle) proc)
+    (envoy-ssh-uds--connect-retry
+     handle on-frame on-ready 0
+     (lambda ()
+       (envoy-ssh-uds--start-bootstrap
+        ssh-program host user port ssh-args remote-binary remote-socket)))))
+
+(defun envoy-ssh-uds--connect-retry (handle on-frame on-ready attempt &optional bootstrap-fn bootstrapped-p)
+  "Retry SSH-forwarded UDS connection for HANDLE."
+  (when (and (not (envoy-ssh-uds--handle-disconnecting handle))
+             (file-exists-p (envoy-ssh-uds--handle-local-socket handle)))
+    (condition-case nil
+        (envoy-uds--connect
+         (envoy-ssh-uds--handle-local-socket handle)
+         on-frame
+         (lambda ()
+           (envoy-ssh-uds--notify-disconnect handle))
+         (lambda (uds-handle)
+           (setf (envoy-ssh-uds--handle-uds-handle handle) uds-handle)
+           (funcall on-ready handle)))
+      (file-error nil)))
+  (unless (or (envoy-ssh-uds--handle-disconnecting handle)
+              (envoy-ssh-uds--handle-uds-handle handle))
+    (cond
+     ((and bootstrap-fn
+           (not bootstrapped-p)
+           (>= attempt envoy-ssh-bootstrap-attempt))
+      (funcall bootstrap-fn)
+      (run-with-timer envoy-ssh-connect-delay nil
+                      #'envoy-ssh-uds--connect-retry
+                      handle on-frame on-ready (1+ attempt) bootstrap-fn t))
+     ((< attempt envoy-ssh-connect-attempts)
+      (run-with-timer envoy-ssh-connect-delay nil
+                      #'envoy-ssh-uds--connect-retry
+                      handle on-frame on-ready (1+ attempt) bootstrap-fn bootstrapped-p))
+     (t
+      (error "Timed out waiting for SSH-forwarded Envoy socket at %s"
+             (envoy-ssh-uds--handle-local-socket handle))))))
+
+(defun envoy-ssh-uds--notify-disconnect (handle)
+  "Notify HANDLE's disconnect callback exactly once."
+  (unless (envoy-ssh-uds--handle-disconnecting handle)
+    (setf (envoy-ssh-uds--handle-disconnecting handle) t)
+    (when (envoy-ssh-uds--handle-on-disconnect handle)
+      (funcall (envoy-ssh-uds--handle-on-disconnect handle)))))
+
+(defun envoy-ssh-uds--sentinel (proc _event)
+  "Handle SSH tunnel PROC state changes."
+  (unless (process-live-p proc)
+    (let ((handle (process-get proc 'envoy-ssh-uds-handle)))
+      (when handle
+        (envoy-ssh-uds--notify-disconnect handle)))))
+
+(defun envoy-ssh-uds--send (handle stream-id payload)
+  "Send STREAM-ID and PAYLOAD through SSH-backed HANDLE."
+  (envoy-uds--send (envoy-ssh-uds--handle-uds-handle handle) stream-id payload))
+
+(defun envoy-ssh-uds--disconnect (handle)
+  "Disconnect SSH-backed HANDLE and release resources."
+  (when handle
+    (setf (envoy-ssh-uds--handle-disconnecting handle) t)
+    (let ((uds-handle (envoy-ssh-uds--handle-uds-handle handle)))
+      (when uds-handle
+        (envoy-uds--disconnect uds-handle)))
+    (let ((proc (envoy-ssh-uds--handle-ssh-process handle)))
+      (when (and proc (process-live-p proc))
+        (delete-process proc)))
+    (let ((buf (envoy-ssh-uds--handle-ssh-buffer handle)))
+      (when (and buf (buffer-live-p buf))
+        (kill-buffer buf)))
+    (let ((dir (envoy-ssh-uds--handle-socket-dir handle)))
+      (when dir
+        (ignore-errors (delete-directory dir t))))))
+
+(defun envoy-ssh-uds--live-p (handle)
+  "Non-nil if SSH-backed HANDLE still has a live tunnel and UDS session."
+  (and handle
+       (envoy-ssh-uds--handle-uds-handle handle)
+       (envoy-uds--live-p (envoy-ssh-uds--handle-uds-handle handle))
+       (let ((proc (envoy-ssh-uds--handle-ssh-process handle)))
+         (and proc (process-live-p proc)))))
 
 (provide 'envoy-transport)
 ;;; envoy-transport.el ends here

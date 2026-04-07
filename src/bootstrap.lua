@@ -1,5 +1,7 @@
 local ctx = {
   handshake = false,
+  next_server_stream_id = -1,
+  next_file_op_id = 1,
 }
 
 -- Coroutine-based wait/wake (no Zig primitives needed)
@@ -32,10 +34,30 @@ local function sleep(ms)
   wait("_timer:" .. id)
 end
 
+local function next_file_op_id()
+  local id = ctx.next_file_op_id
+  ctx.next_file_op_id = id + 1
+  return id
+end
+
+local function await_file_op(start)
+  local op_id = next_file_op_id()
+  start(op_id)
+  local ok, a, b = wait("_file:" .. op_id)
+  if not ok then
+    error(a)
+  end
+  return a, b
+end
+
 -- Timer callback from Zig
 
 function envoy._on_timer(id)
   wake("_timer:" .. id)
+end
+
+function envoy._on_file_op(op_id, ok, a, b)
+  wake("_file:" .. op_id, ok, a, b)
 end
 
 -- Helper to send error responses
@@ -130,12 +152,21 @@ handlers.resize_process = function(msg)
 end
 
 handlers.open_stream = function(msg)
-  local request_id, stream_id, kind, process_id, replay_bytes = msg[2], msg[3], msg[4], msg[5], msg[6]
+  local request_id, stream_id, process_id, replay_bytes = msg[2], msg[3], msg[4], msg[5]
   local ok, err = pcall(envoy.bind, process_id, stream_id, replay_bytes)
   if not ok then
     return send_error(request_id, tostring(err))
   end
-  envoy.send(0, {"stream_opened", request_id, stream_id, kind, process_id})
+  envoy.send(0, {"stream_opened", request_id, stream_id, process_id})
+end
+
+handlers.ack_stream = function(msg)
+  local request_id, stream_id = msg[2], msg[3]
+  local ok, err = pcall(envoy._ack_stream, stream_id)
+  if not ok then
+    return send_error(request_id, tostring(err))
+  end
+  send_ok(request_id, "stream acked")
 end
 
 handlers.close_stream = function(msg)
@@ -169,8 +200,8 @@ function envoy._on_control(msg)
 end
 
 function envoy._on_stream(stream_id, data)
-  -- Inbound stream data from client is routed directly to processes by Zig.
-  -- This callback exists for future extensibility.
+  -- Process-bound stream data is consumed in Zig.
+  -- Any other inbound stream is dispatched here for Lua-defined handlers.
 end
 
 function envoy._on_process_exit(process_id, exit_status)
@@ -191,6 +222,8 @@ end
 
 function envoy._on_disconnect()
   ctx.handshake = false
+  ctx.next_server_stream_id = -1
+  ctx.next_file_op_id = 1
   envoy.unbind_all()
 end
 
@@ -198,3 +231,31 @@ end
 envoy.wait = wait
 envoy.wake = wake
 envoy.sleep = sleep
+
+function envoy.alloc_server_stream_id()
+  local stream_id = ctx.next_server_stream_id
+  ctx.next_server_stream_id = stream_id - 1
+  return stream_id
+end
+
+function envoy.file_open(path, opts)
+  return envoy._file_open(path, opts or {})
+end
+
+function envoy.file_pread(file_id, offset, max_bytes)
+  return await_file_op(function(op_id)
+    envoy._file_pread(file_id, op_id, offset, max_bytes)
+  end)
+end
+
+function envoy.file_pwrite(file_id, offset, data)
+  return await_file_op(function(op_id)
+    envoy._file_pwrite(file_id, op_id, offset, data)
+  end)
+end
+
+function envoy.file_close(file_id)
+  return await_file_op(function(op_id)
+    envoy._file_close(file_id, op_id)
+  end)
+end

@@ -3,6 +3,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'seq)
 (require 'envoy-transport)
 (require 'envoy-test-fixtures)
 
@@ -127,6 +128,22 @@
   (envoy-test--with-conn (conn)
     (should (equal (envoy-backend-name (envoy-connection-backend conn)) "uds"))
     (should (envoy-connection-live-p conn))))
+
+(ert-deftest envoy-ssh-command-builders ()
+  (let ((tunnel (envoy-ssh--tunnel-command
+                 "ssh" "example.com" "alice" 2222 '("-v")
+                 "/tmp/local.sock" "/tmp/remote.sock"))
+        (bootstrap (envoy-ssh--remote-start-command
+                    "ssh" "example.com" "alice" 2222 '("-v")
+                    "/usr/bin/envoy" "/tmp/remote.sock")))
+    (should (equal tunnel
+                   '("ssh" "-p" "2222" "-v" "alice@example.com"
+                     "-N" "-o" "ExitOnForwardFailure=yes"
+                     "-o" "StreamLocalBindUnlink=yes"
+                     "-L" "/tmp/local.sock:/tmp/remote.sock")))
+    (should (equal (seq-take bootstrap 5)
+                   '("ssh" "-p" "2222" "-v" "alice@example.com")))
+    (should (string-match-p "/usr/bin/envoy" (mapconcat #'identity bootstrap " ")))))
 
 (provide 'envoy-transport-test)
 ;;; envoy-transport-test.el ends here

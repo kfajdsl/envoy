@@ -18,6 +18,7 @@ pub const Daemon = struct {
     allocator: std.mem.Allocator,
     options: Options,
     socket_path: []u8,
+    thread_pool: xev.ThreadPool,
     loop: xev.Loop,
     listener_fd: std.posix.fd_t,
     listener_stream: xev.Stream,
@@ -34,19 +35,26 @@ pub const Daemon = struct {
         const socket_path = try allocator.dupe(u8, options.socket_path);
         errdefer allocator.free(socket_path);
 
-        var loop = try xev.Loop.init(.{});
+        var thread_pool = xev.ThreadPool.init(.{});
+        errdefer {
+            thread_pool.shutdown();
+            thread_pool.deinit();
+        }
+
+        var loop = try xev.Loop.init(.{ .thread_pool = &thread_pool });
         errdefer loop.deinit();
 
         const listener_fd = try createListener(socket_path);
         errdefer {
             std.posix.close(listener_fd);
-            std.fs.deleteFileAbsolute(socket_path) catch {};
+            deleteSocketFile(socket_path) catch {};
         }
 
         daemon.* = .{
             .allocator = allocator,
             .options = options,
             .socket_path = socket_path,
+            .thread_pool = thread_pool,
             .loop = loop,
             .listener_fd = listener_fd,
             .listener_stream = xev.Stream.initFd(listener_fd),
@@ -93,7 +101,9 @@ pub const Daemon = struct {
         self.listener_stream.deinit();
         std.posix.close(self.listener_fd);
         self.loop.deinit();
-        std.fs.deleteFileAbsolute(self.socket_path) catch {};
+        self.thread_pool.shutdown();
+        self.thread_pool.deinit();
+        deleteSocketFile(self.socket_path) catch {};
         self.allocator.free(self.socket_path);
         self.allocator.destroy(self);
     }
@@ -290,6 +300,10 @@ const ClientConnection = struct {
         }
 
         self.daemon.processes.handleInboundStreamData(stream_id, payload) catch |err| {
+            if (err == error.UnknownStream) {
+                self.daemon.lua.dispatchStreamData(stream_id, payload);
+                return;
+            }
             std.log.warn("inbound stream {d} data error: {s}", .{ stream_id, @errorName(err) });
         };
     }
@@ -438,11 +452,11 @@ const ClientConnection = struct {
 
 fn createListener(socket_path: []const u8) !std.posix.fd_t {
     const parent_dir = std.fs.path.dirname(socket_path) orelse return error.InvalidPath;
-    std.fs.makeDirAbsolute(parent_dir) catch |err| switch (err) {
+    makeSocketParentDir(parent_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
-    std.fs.deleteFileAbsolute(socket_path) catch |err| switch (err) {
+    deleteSocketFile(socket_path) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
@@ -458,4 +472,20 @@ fn createListener(socket_path: []const u8) !std.posix.fd_t {
     try std.posix.bind(fd, &address.any, address.getOsSockLen());
     try std.posix.listen(fd, 1);
     return fd;
+}
+
+fn makeSocketParentDir(parent_dir: []const u8) !void {
+    if (std.fs.path.isAbsolute(parent_dir)) {
+        try std.fs.makeDirAbsolute(parent_dir);
+    } else {
+        try std.fs.cwd().makePath(parent_dir);
+    }
+}
+
+fn deleteSocketFile(socket_path: []const u8) !void {
+    if (std.fs.path.isAbsolute(socket_path)) {
+        try std.fs.deleteFileAbsolute(socket_path);
+    } else {
+        try std.fs.cwd().deleteFile(socket_path);
+    }
 }
