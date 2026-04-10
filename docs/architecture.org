@@ -21,15 +21,16 @@ The implementation is split into:
 ** Architecture
 
 #+begin_example
-Client -> Transport (Zig) -> decode msgpack -> Lua _on_control(msg)
-                                                    |
-                                              Lua handlers
-                                                    |
-                                          envoy.send/spawn/bind/...
-                                                    |
-                                            Zig host functions
-                                                    |
-                                      Transport / Process Manager (Zig)
+Client -> Transport (Zig) -> stream 0 msgpack -> Lua _on_control(msg)
+                              nonzero stream  -> Process Manager or Lua _on_stream
+                                                     |
+                                               Lua handlers
+                                                     |
+                                           envoy.send/spawn/bind/...
+                                                     |
+                                             Zig host functions
+                                                     |
+                                   Transport / Process Manager / File I/O (Zig)
 #+end_example
 
 Zig calls Lua event handlers as plain synchronous =pcall= s within xev event loop callbacks. There is no separate Lua event loop. Lua manages its own coroutines via =coroutine.create/resume/yield= for async flows like stream ACK patterns.
@@ -38,6 +39,7 @@ Zig calls Lua event handlers as plain synchronous =pcall= s within xev event loo
 
 - The primary transport backend is a local Unix domain socket at =/tmp/envoy-<uid>/daemon.sock=.
 - The Emacs client can also reach a remote daemon via SSH streamlocal forwarding to that same socket path model.
+- The daemon socket path is configurable via =--socket= and may be absolute or relative to the daemon process working directory.
 - Envoy accepts at most one live client connection at a time.
 - When a client connects, Lua's =_on_connect= is called.
 - When a client disconnects, Lua's =_on_disconnect= is called, which unbinds all streams.
@@ -50,7 +52,7 @@ All traffic shares one byte-stream transport connection.
 - Outer frame: =u32be frame_len= + =i32be stream_id= + opaque payload bytes.
 - =frame_len= includes the =stream_id= field plus payload bytes.
 - Logical stream =0= is reserved for control traffic (MessagePack-encoded arrays).
-- Positive stream ids are client-allocated; negative stream ids are reserved for server-allocated streams.
+- Positive stream ids are client-allocated; negative stream ids are reserved for server-allocated streams by convention.
 - Nonzero logical streams carry opaque payload bytes. An empty payload is reserved as a clean end-of-stream marker.
 
 ** Control Protocol
@@ -82,7 +84,7 @@ Control payloads on stream =0= are MessagePack arrays where the first element is
 - =["stream_closed", stream_id, reason]=
 - =["process_exited", process_id, exit_status]=
 
-Adding new message types requires only editing =bootstrap.lua= -- no Zig recompilation needed.
+Adding Lua-only control message types usually requires only editing =bootstrap.lua=. New host capabilities still require Zig changes.
 
 ** Zig Host Functions
 
@@ -101,7 +103,7 @@ The =envoy= global table exposes these primitives to Lua:
 | =envoy.processes()=             | List process summaries                     |
 | =envoy.shutdown()=              | Stop the daemon                            |
 | =envoy.timer(ms)=               | Schedule a timer, returns ID               |
-| =envoy._file_open(path, opts)=  | Open a file and return a file ID           |
+| =envoy._file_open(path, opts)=  | Open a file synchronously and return a file ID |
 | =envoy._file_pread(id, op, off, n)= | Schedule an async positional read     |
 | =envoy._file_pwrite(id, op, off, bytes)= | Schedule an async positional write |
 | =envoy._file_close(id, op)=     | Close a file after pending ops drain       |
@@ -118,7 +120,7 @@ The =envoy= global table exposes these primitives to Lua:
 | =envoy._on_connect()=                      | Client connected                                                                                                                   |
 | =envoy._on_disconnect()=                   | Client disconnected                                                                                                                |
 | =envoy._on_timer(id)=                      | Timer fired                                                                                                                        |
-| =envoy._on_file_op(op_id, ok, a, b)=      | Async file read/write/close completion                                                                                             |
+| =envoy._on_file_op(op_id, ok, a, b)=      | Async file completion: read -> =(data, eof)=, write -> =(written)=, close -> no extra values, error -> =(message)=             |
 
 ** Lua Runtime
 
@@ -127,7 +129,19 @@ The =envoy= global table exposes these primitives to Lua:
 - Unsafe globals (=loadfile=, =dofile=, =package=, =require=, =os=, =io=, =debug=) are removed.
 - The bootstrap script defines =envoy.wait(key)=, =envoy.wake(key)=, and =envoy.sleep(ms)= for coroutine-based async coordination.
 - The bootstrap script also defines =envoy.alloc_server_stream_id()= plus coroutine-friendly wrappers =envoy.file_open()=, =envoy.file_pread()=, =envoy.file_pwrite()=, and =envoy.file_close()= over the raw file host API.
+- File paths used by the Lua file API are interpreted by the daemon process, not by the client.
 - User code can override or extend handlers at runtime via =load_chunk=.
+
+** Async File I/O
+
+Envoy's file API is split between a synchronous open step and async data operations:
+
+- =envoy._file_open()= validates open mode and returns a stable file ID immediately.
+- =envoy._file_pread()=, =envoy._file_pwrite()=, and =envoy._file_close()= run through libxev's file integration on the daemon loop thread pool.
+- Reads are positional and report both the byte slice and an EOF flag.
+- Writes are positional and report the number of bytes written.
+- Close is deferred until all pending operations on that file drain; new ops fail with =ClosePending= once close has been requested.
+- The bootstrap wrappers map these completions back into Lua coroutines via =envoy.wait()/wake()= and =envoy._on_file_op()=.
 
 ** Process Model
 
@@ -139,12 +153,13 @@ Processes are created with either =openpty= (PTY mode) or pipes (pipe mode):
 - Bounded raw output replay buffer per process.
 - Optional attachment of a nonzero logical stream for bidirectional process I/O.
 - Stream attachment is two-phase: =open_stream= binds a stream and captures replay / pre-ACK output, then =ack_stream= releases buffered data and future payloads.
+- If a process has already exited by the time a stream is bound, ACK still flushes replay first and then emits EOF on that stream.
 - For pipe-mode stdin, an empty inbound stream payload requests EOF on the child's stdin after pending writes drain.
 - Process exit produces a =process_exited= event routed through Lua.
 
 ** Emacs Client
 
-The Emacs side is two files: =envoy.el= (protocol-agnostic core) and =envoy-transport.el= (UDS backend + frame codec). External dependencies are =msgpack= (MessagePack serialization) and =futur= (promise/future). Requires Emacs 29.1+.
+The Emacs side is two files: =envoy.el= (protocol-agnostic core) and =envoy-transport.el= (UDS backends + frame codec). External dependencies are =msgpack= (MessagePack serialization) and =futur= (promise/future). Requires Emacs 29.1+.
 
 *** Backend Abstraction
 
@@ -214,7 +229,7 @@ Incoming frames are routed by =envoy--handle-frame=:
 =envoy-transport.el= also provides =envoy-ssh-uds-backend= for remote daemons:
 
 - *Tunnel*: starts =ssh -L <local-socket>:<remote-socket> -N= and reuses the same frame codec and local UDS client.
-- *Bootstrap*: after repeated failed local connects, optionally runs a short-lived remote SSH command that starts =envoy --socket <remote-socket>= when needed.
+- *Bootstrap*: after repeated failed local connects, optionally runs a short-lived remote SSH command that starts =envoy --socket <remote-socket>= when needed. The default remote socket template is =/tmp/envoy-%s/daemon.sock= and bootstrap starts after =envoy-ssh-bootstrap-attempt= retries.
 - *Lifecycle*: the SSH tunnel and forwarded local socket are owned by the backend handle; disconnect tears down both.
 
 ** Ownership Rules
