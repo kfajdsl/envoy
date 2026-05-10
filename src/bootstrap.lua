@@ -72,7 +72,24 @@ end
 
 -- Control message handlers
 
-local handlers = {}
+local core_handlers = {}
+local user_handlers = {}
+
+envoy.handlers = setmetatable({}, {
+  __index = user_handlers,
+  __newindex = function(_, name, handler)
+    if core_handlers[name] ~= nil then
+      error("cannot override built-in control handler: " .. tostring(name), 2)
+    end
+    if handler ~= nil and type(handler) ~= "function" then
+      error("control handler must be a function: " .. tostring(name), 2)
+    end
+    user_handlers[name] = handler
+  end,
+  __metatable = false,
+})
+
+local handlers = core_handlers
 
 handlers.hello = function(msg)
   if ctx.handshake then
@@ -102,25 +119,6 @@ handlers.load_chunk = function(msg)
     return send_error(request_id, tostring(err2))
   end
   send_ok(request_id, "chunk loaded")
-end
-
-handlers.lua_call = function(msg)
-  local request_id, function_name = msg[2], msg[3]
-  local args = msg[4] or {}
-
-  local fn = _G[function_name]
-  if type(fn) ~= "function" then
-    return send_error(request_id, "unknown Lua function: " .. tostring(function_name))
-  end
-
-  local results = table.pack(pcall(fn, table.unpack(args)))
-  if not results[1] then
-    return send_error(request_id, tostring(results[2]))
-  end
-
-  local value = results[2]
-  if value == nil then value = nil end
-  envoy.send(0, {"lua_result", request_id, value})
 end
 
 handlers.list_processes = function(msg)
@@ -188,9 +186,17 @@ function envoy._on_control(msg)
     return send_error(nil, "hello must be sent first")
   end
 
-  local handler = handlers[msg_type]
+  local handler = core_handlers[msg_type]
   if not handler then
-    return send_error(msg[2], "unexpected control message for daemon")
+    local handler_table = envoy.handlers
+    if type(handler_table) ~= "table" then
+      return send_error(msg[2], "control handler table unavailable")
+    end
+
+    handler = handler_table[msg_type]
+    if type(handler) ~= "function" then
+      return send_error(msg[2], "unexpected control message for daemon")
+    end
   end
 
   local ok, err = pcall(handler, msg)

@@ -716,6 +716,8 @@ test "runtime loads bootstrap and has envoy table" {
 
     try std.testing.expect(lua.getGlobal(runtime.state, "envoy") == .table);
     try std.testing.expect(lua.getField(runtime.state, -1, "_on_control") == .function);
+    lua.pop(runtime.state, 1);
+    try std.testing.expect(lua.getField(runtime.state, -1, "handlers") == .table);
     lua.setTop(runtime.state, 0);
 }
 

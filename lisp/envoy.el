@@ -276,7 +276,6 @@ HANDLER is called as (HANDLER STREAM-ID DATA) with a unibyte payload."
 
     (`("pong" ,rid)                (envoy--deliver conn rid t))
     (`("ok" ,rid ,val)             (envoy--deliver conn rid val))
-    (`("lua_result" ,rid ,val)     (envoy--deliver conn rid val))
     (`("processes" ,rid ,val)      (envoy--deliver conn rid val))
     (`("process_created" ,rid ,id) (envoy--deliver conn rid id))
 

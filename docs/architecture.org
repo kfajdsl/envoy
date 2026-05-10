@@ -64,7 +64,6 @@ Control payloads on stream =0= are MessagePack arrays where the first element is
 - =["ping", request_id]= -- liveness check
 - =["shutdown", request_id]= -- stop daemon
 - =["load_chunk", request_id, name, source]= -- load Lua code
-- =["lua_call", request_id, function_name, [args]]= -- call a Lua function
 - =["list_processes", request_id]= -- list managed processes
 - =["create_process", request_id, cwd, [argv], pty]= -- spawn process
 - =["resize_process", request_id, process_id, rows, cols]= -- resize PTY
@@ -77,7 +76,6 @@ Control payloads on stream =0= are MessagePack arrays where the first element is
 - =["pong", request_id]=
 - =["ok", request_id, message]=
 - =["error", request_id_or_nil, message]=
-- =["lua_result", request_id, value]=
 - =["processes", request_id, [summaries]]=
 - =["process_created", request_id, process_id]=
 - =["stream_opened", request_id, stream_id, process_id]=
@@ -103,6 +101,7 @@ The =envoy= global table exposes these primitives to Lua:
 | =envoy.processes()=             | List process summaries                     |
 | =envoy.shutdown()=              | Stop the daemon                            |
 | =envoy.timer(ms)=               | Schedule a timer, returns ID               |
+| =envoy.handlers=                | User control message handler table         |
 | =envoy._file_open(path, opts)=  | Open a file synchronously and return a file ID |
 | =envoy._file_pread(id, op, off, n)= | Schedule an async positional read     |
 | =envoy._file_pwrite(id, op, off, bytes)= | Schedule an async positional write |
@@ -130,7 +129,7 @@ The =envoy= global table exposes these primitives to Lua:
 - The bootstrap script defines =envoy.wait(key)=, =envoy.wake(key)=, and =envoy.sleep(ms)= for coroutine-based async coordination.
 - The bootstrap script also defines =envoy.alloc_server_stream_id()= plus coroutine-friendly wrappers =envoy.file_open()=, =envoy.file_pread()=, =envoy.file_pwrite()=, and =envoy.file_close()= over the raw file host API.
 - File paths used by the Lua file API are interpreted by the daemon process, not by the client.
-- User code can override or extend handlers at runtime via =load_chunk=.
+- User code can extend handlers at runtime via =load_chunk= by assigning functions in =envoy.handlers=. Built-in handler names cannot be assigned through =envoy.handlers= and built-ins are dispatch-preferred. Request-style handlers should usually reply with =["ok", request_id, value]= or =["error", request_id, message]=.
 
 ** Async File I/O
 
@@ -212,7 +211,7 @@ Incoming frames are routed by =envoy--handle-frame=:
 - Stream 0: payload is decoded from MessagePack, then dispatched by =envoy--handle-control= via =pcase= on the message type tag.
 - Nonzero streams: payload is passed to the registered stream handler (if any).
 
-=envoy-request= auto-generates a monotonic request ID and stashes a futur in =pending=. When a response arrives (=ok=, =error=, =pong=, =lua_result=, =processes=, =process_created=, =stream_opened=), the matching futur is resolved or failed. Unsolicited server events (=stream_closed=, =process_exited=) are forwarded to the connection's =on-event= callback.
+=envoy-request= auto-generates a monotonic request ID and stashes a futur in =pending=. When a response arrives (=ok=, =error=, =pong=, =processes=, =process_created=, =stream_opened=), the matching futur is resolved or failed. Unsolicited server events (=stream_closed=, =process_exited=) are forwarded to the connection's =on-event= callback.
 
 *** UDS Transport
 

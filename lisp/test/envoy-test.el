@@ -52,6 +52,27 @@
     (let ((f (envoy-request conn "load_chunk" "x" "bad lua")))
       (should-error (futur-blocking-wait-to-get-result f)))))
 
+(ert-deftest envoy-load-chunk-evaluates-source-and-preserves-loader ()
+  "load_chunk evaluates source and cannot shadow itself."
+  (envoy-test--with-conn (conn)
+    (should-error
+     (futur-blocking-wait-to-get-result
+      (envoy-request
+       conn "load_chunk" "shadow-load-chunk"
+       "envoy.handlers.load_chunk = function(msg) envoy.send(0, {'ok', msg[2], 'overridden'}) end")))
+    (should (equal (futur-blocking-wait-to-get-result
+                    (envoy-request conn "load_chunk" "mark-load-chunk"
+                                   (concat
+                                    "envoy._load_chunk_seen = 1\n"
+                                    "envoy.handlers.load_chunk_test = function(msg) end")))
+                   "chunk loaded"))
+    (should (equal (futur-blocking-wait-to-get-result
+                    (envoy-request conn "load_chunk" "check-load-chunk"
+                                   (concat
+                                    "assert(envoy._load_chunk_seen == 1)\n"
+                                    "assert(type(envoy.handlers.load_chunk_test) == 'function')")))
+                   "chunk loaded"))))
+
 (ert-deftest envoy-request-multiple-independent ()
   "Concurrent requests resolve with correct results."
   (envoy-test--with-conn (conn)
